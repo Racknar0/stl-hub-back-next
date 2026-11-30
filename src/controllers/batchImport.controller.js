@@ -1307,7 +1307,9 @@ export const getBatchQueue = async (req, res) => {
       include: {
         batch: true
       },
-      orderBy: { createdAt: 'desc' },
+      // Por id (clave primaria, mismo orden que createdAt): ordenar por createdAt sin índice hacía un
+      // filesort con las columnas JSON grandes y MySQL fallaba con "Out of sort memory" (error 1038).
+      orderBy: { id: 'desc' },
       ...(take ? { take } : {})
     });
     return res.json({ success: true, items: queue });
