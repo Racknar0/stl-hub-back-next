@@ -1295,3 +1295,20 @@ model TrendTopic {
   @@index([collectedAt])
   @@map("trendtopic")
 }
+
+/// Pregunta y respuesta de Lía, asociadas a una sesión de chat sin vínculo con la cuenta.
+model SupportChatTurn {
+  id            Int      @id @default(autoincrement())
+  sessionId     String   @db.Char(36)
+  requestId     String   @db.Char(36) // evita guardar dos veces un mensaje reenviado
+  question      String   @db.VarChar(500)
+  answer        String   @db.Text
+  locale        String   @db.VarChar(5)
+  responseTopic String?  @db.VarChar(16)
+  shortcut      Boolean  @default(false)
+  createdAt     DateTime @default(now())
+
+  @@unique([sessionId, requestId])
+  @@index([sessionId, id])
+  @@map("supportchatturn")
+}

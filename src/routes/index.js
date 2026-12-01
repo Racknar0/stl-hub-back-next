@@ -30,6 +30,7 @@ import adminShortLinksRoutes from './shortLinks/admin.js';
 import heroBannersRoutes, { publicHeroBannersRouter } from './heroBanners/index.js';
 import adminLicensesRoutes, { publicLicensesRouter } from './licenses/index.js';
 import reviewsRoutes, { adminReviewsRouter } from './reviews/index.js';
+import supportChatRoutes, { adminSupportChatRouter } from './supportChat/index.js';
 import { requireAuth, requireAdmin, requireAuthOrQueryToken } from '../middlewares/auth.js';
 import {
   createGiftCode, listGiftCodes, updateGiftCode, deleteGiftCode,
@@ -78,6 +79,8 @@ router.use('/admin/licenses', adminLicensesRoutes);
 // Opiniones sobre la web: público/usuario en /reviews, moderación en /admin/reviews
 router.use('/reviews', reviewsRoutes);
 router.use('/admin/reviews', adminReviewsRouter);
+router.use('/support-chat', supportChatRoutes);
+router.use('/admin/support-chat', adminSupportChatRouter);
 router.use('/', telegramRoutes);
 
 // ─── Gift Codes ────────────────────────────────────────
