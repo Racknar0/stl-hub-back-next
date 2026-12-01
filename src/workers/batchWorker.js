@@ -31,6 +31,8 @@ import {
   hasBatchStopRequest,
   clearBatchStopRequest,
 } from '../utils/batchProxySwitch.js'
+import { inspectBatchQrImage, blurBatchQrImage } from '../services/batchQrDetector.service.js'
+import { batchQrReviewRequired, getValidatedBatchQrReview, queueBatchQrReview } from '../services/batchQrReview.service.js'
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js'
 import { runCmd, attachAutoAcceptTerms, safeMkdir } from '../utils/megaCmd.js'
 import { extractArchiveWithFallback, run7z } from '../utils/archiveExtractor.js'
@@ -886,7 +888,14 @@ function getFileHash(filePath) {
   }
 }
 
-async function extractImages(folderPath, slug) {
+class BatchQrReviewRequired extends Error {
+  constructor(images) {
+    super('Revisa los avisos de QR de esta fila antes de confirmar.')
+    this.images = images
+  }
+}
+
+async function extractImages(folderPath, slug, item, qrReview) {
   const allImages = getAllFiles(folderPath).filter(f => IMAGE_EXTS.includes(path.extname(f).toLowerCase()))
   const saved = []
   if (!allImages.length) return saved
@@ -907,6 +916,32 @@ async function extractImages(folderPath, slug) {
 
   if (!images.length) return saved
 
+  const plans = new Map()
+  if (qrReview) {
+    const reviewedImages = new Map(qrReview.images.map(image => [image.path, image]))
+    const lateFindings = []
+    for (const file of images) {
+      const relative = path.relative(UPLOADS_DIR, file).split(path.sep).join('/')
+      const source = await fs.promises.readFile(file)
+      const sha256 = crypto.createHash('sha256').update(source).digest('hex')
+      const review = reviewedImages.get(relative)
+      if (review) {
+        if (review.fingerprint.sha256 !== sha256) throw new BatchQrReviewRequired()
+        plans.set(file, { sha256, review })
+        continue
+      }
+      const discovered = await inspectBatchQrImage(source)
+      if (discovered.findings.some(finding => finding.kind === 'possible')) lateFindings.push(relative)
+      const findings = discovered.findings.map(finding => ({ ...finding, decision: 'blur' }))
+      plans.set(file, { sha256, review: { ...discovered, findings } })
+    }
+
+    if (lateFindings.length) {
+      throw new BatchQrReviewRequired([...new Set([...(item.images || []), ...lateFindings])])
+    }
+
+  }
+
   // Misma estructura que el uploader: images/{slug}/ + images/{slug}/thumbs/
   const imgDir = path.join(IMAGES_DIR, slug)
   const thumbsDir = path.join(imgDir, 'thumbs')
@@ -918,13 +953,30 @@ async function extractImages(folderPath, slug) {
     const outName = `${Date.now()}_${i}.webp`
     const dest = path.join(imgDir, outName)
     try {
-      await sharp(images[i])
+      const plan = plans.get(images[i])
+      let source = images[i]
+      if (plan) {
+        source = await fs.promises.readFile(images[i])
+        if (crypto.createHash('sha256').update(source).digest('hex') !== plan.sha256) {
+          throw new BatchQrReviewRequired()
+        }
+        source = await blurBatchQrImage(source, plan.review) || source
+      }
+      await sharp(source)
         .rotate()
         .resize({ width: 1600, withoutEnlargement: true })
         .webp({ quality: 80, effort: 6 })
         .toFile(dest)
       saved.push(path.relative(UPLOADS_DIR, dest).replace(/\\/g, '/'))
-    } catch (e) { console.warn(`[BATCH][IMG] Error procesando ${images[i]}: ${e.message}`) }
+    } catch (e) {
+      // Si el desenfoque falla, la foto con el QR no llega a la galería.
+      if (e instanceof BatchQrReviewRequired || plans.get(images[i])?.review.findings.some(finding => finding.decision === 'blur')) {
+        for (const file of saved) await fs.promises.unlink(path.join(UPLOADS_DIR, file)).catch(() => {})
+        await fs.promises.unlink(dest).catch(() => {})
+        throw e
+      }
+      console.warn('[BATCH][IMG] Error procesando', images[i], e.message)
+    }
   }
 
   // Generar thumbnails (primeras 2 imágenes, 400x400) igual que el uploader
@@ -1224,11 +1276,16 @@ async function prepareItemForMain(item, updateItem, artifacts = {}) {
     .map((b) => b.backupAccount)
     .filter((b) => b && b.type === 'backup')
 
+  // Las filas confirmadas antes de incorporar QR conservan su subida.
+  const needsQrReview = await batchQrReviewRequired(item)
+  const qrReview = needsQrReview ? await getValidatedBatchQrReview(item) : null
+  if (qrReview && qrReview.status !== 'ready') throw new BatchQrReviewRequired()
+
   await updateItem({ error: 'Extrayendo archivos internos...', mainStatus: 'EXTRACTING' })
   await extractInnerArchives(folderPath)
 
   await updateItem({ error: 'Procesando imágenes...' })
-  const imagePaths = await extractImages(folderPath, slug)
+  const imagePaths = await extractImages(folderPath, slug, item, qrReview)
 
   // El marcador va antes de comprimir: si el backend se reinicia a mitad (tarda minutos),
   // el arranque borra el .7z a medio hacer.
@@ -1484,6 +1541,22 @@ async function processMainQueueItem(item) {
   } catch (err) {
     const msg = String(err?.message || err).slice(0, 500)
     const manualStop = /BATCH_STOP_REQUESTED/i.test(msg)
+
+    if (err instanceof BatchQrReviewRequired) {
+      const current = await updateItem({
+        status: 'DRAFT',
+        mainStatus: 'PENDING',
+        backupStatus: 'PENDING',
+        mainProgress: 0,
+        error: msg,
+        ...(err.images ? { images: err.images } : {}),
+      })
+      await queueBatchQrReview(current).catch(reviewError => {
+        console.warn('[BATCH][QR] No se pudo preparar la revisión', item.id, reviewError.message)
+      })
+      cleanupMainArtifacts(artifacts, 'item=' + item.id + ' phase=main qr-review')
+      return
+    }
 
     if (manualStop) {
       await updateItem({

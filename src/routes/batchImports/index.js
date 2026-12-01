@@ -5,6 +5,9 @@ import {
   scanLocalDirectory, 
   getScanStatus, 
   getBatchQueue, 
+  getBatchItemQr,
+  decideBatchItemQr,
+  retryBatchItemQr,
   retryBatchAiFailedItems, 
   updateBatchItem, 
   updateBatchItemsBulk, 
@@ -33,6 +36,9 @@ router.post('/precalculate-similars/stop', requireAuth, requireAdmin, stopPrecal
 router.get('/precalculate-similars/status', requireAuth, requireAdmin, getPrecalculateSimilarsStatus);
 router.get('/', requireAuth, requireAdmin, getBatchQueue);
 router.post('/items-bulk', requireAuth, requireAdmin, updateBatchItemsBulk);
+router.get('/items/:id/qr', requireAuth, requireAdmin, getBatchItemQr);
+router.post('/items/:id/qr', requireAuth, requireAdmin, decideBatchItemQr);
+router.post('/items/:id/qr/retry', requireAuth, requireAdmin, retryBatchItemQr);
 router.patch('/items/:id', requireAuth, requireAdmin, updateBatchItem);
 router.post('/confirm', requireAuth, requireAdmin, confirmBatchItems);
 router.post('/stop-and-draft', requireAuth, requireAdmin, stopAndResetBatchToDraft);

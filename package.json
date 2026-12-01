@@ -32,7 +32,8 @@
     "multer": "^1.4.5-lts.1",
     "nodemailer": "^6.10.0",
     "sharp": "^0.33.4",
-    "telegram": "^2.26.22"
+    "telegram": "^2.26.22",
+    "zxing-wasm": "3.1.8"
   },
   "devDependencies": {
     "nodemon": "^3.1.7",

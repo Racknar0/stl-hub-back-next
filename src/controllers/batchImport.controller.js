@@ -9,6 +9,7 @@ import { extractArchiveWithFallback, isUnsupportedArchiveMethodError } from '../
 import sharp from 'sharp';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
 import { batchAccountLimitMb, batchAccountFreeMb, isActiveBatchBackup } from '../utils/batchAccountCapacity.js';
+import { getBatchQrReview, getBatchQrReviewSummary, requireBatchQrReviewForQueue, decideBatchQrFinding, queueBatchQrReview, retryBatchQrReview } from '../services/batchQrReview.service.js';
 
 const prisma = new PrismaClient();
 const UPLOADS_DIR = path.resolve('uploads');
@@ -1140,6 +1141,9 @@ export const scanLocalDirectory = async (req, res) => {
               mainProgress: 0
             }
           });
+          queueBatchQrReview(createdItem).catch((error) => {
+            console.error('[BATCH QR] No se pudo programar revisión:', error.message);
+          });
 
           aiScannedItems.push({
             itemId: createdItem.id,
@@ -1312,9 +1316,59 @@ export const getBatchQueue = async (req, res) => {
       orderBy: { id: 'desc' },
       ...(take ? { take } : {})
     });
-    return res.json({ success: true, items: queue });
+    const items = [];
+    for (const item of queue) {
+      const qrReview = ['DRAFT', 'FAILED', 'PENDING', 'QUEUED'].includes(item.status)
+        ? await getBatchQrReviewSummary(item)
+        : null;
+      items.push({ ...item, qrReview });
+    }
+    return res.json({ success: true, items });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+export const getBatchItemQr = async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ success: false, message: 'id inválido' });
+    const item = await prisma.batchImportItem.findUnique({ where: { id } });
+    if (!item) return res.status(404).json({ success: false, message: 'Item no encontrado' });
+    return res.json({ success: true, review: await getBatchQrReview(item) });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const decideBatchItemQr = async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ success: false, message: 'id inválido' });
+    const item = await prisma.batchImportItem.findUnique({ where: { id } });
+    if (!item) return res.status(404).json({ success: false, message: 'Item no encontrado' });
+    if (!['DRAFT', 'FAILED', 'PENDING'].includes(item.status)) {
+      return res.status(409).json({ success: false, message: 'El item no está disponible para revisión' });
+    }
+    const review = await decideBatchQrFinding(item, req.body);
+    return res.json({ success: true, review });
+  } catch (error) {
+    return res.status(400).json({ success: false, message: error.message });
+  }
+};
+
+export const retryBatchItemQr = async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ success: false, message: 'id inválido' });
+    const item = await prisma.batchImportItem.findUnique({ where: { id } });
+    if (!item) return res.status(404).json({ success: false, message: 'Item no encontrado' });
+    if (!['DRAFT', 'FAILED', 'PENDING'].includes(item.status)) {
+      return res.status(409).json({ success: false, message: 'El item no está disponible para revisión' });
+    }
+    return res.json({ success: true, review: await retryBatchQrReview(item) });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
   }
 };
 
@@ -1567,11 +1621,19 @@ export const confirmBatchItems = async (req, res) => {
     const reservedKeys = await buildReservedBatchTitleSet(normalizedIds);
 
     let confirmed = 0;
+    const rejectedQrReview = [];
     const confirmedIds = [];
     const renamed = [];
     const rejectedOverLimit = [];
     for (const item of items) {
       if (!item.targetAccount) continue;
+      if (!['DRAFT', 'FAILED', 'PENDING'].includes(item.status)) continue;
+
+      const qrReview = await requireBatchQrReviewForQueue(item);
+      if (qrReview.status !== 'ready') {
+        rejectedQrReview.push({ itemId: item.id, status: qrReview.status, pending: qrReview.pending });
+        continue;
+      }
 
       const accountId = Number(item.targetAccount || 0);
       const acc = accountById.get(accountId);
@@ -1597,13 +1659,16 @@ export const confirmBatchItems = async (req, res) => {
         });
         continue;
       }
-      for (const a of involved) plannedExtraByAccount.set(Number(a.id), Number(plannedExtraByAccount.get(Number(a.id)) || 0) + incomingMb);
-
       const desired = item.title || item.titleEn || item.folderName || `Asset ${item.id}`;
       const uniqueTitle = await ensureUniqueBatchTitle(desired, reservedKeys);
 
-      await prisma.batchImportItem.update({
-        where: { id: item.id },
+      const result = await prisma.batchImportItem.updateMany({
+        where: {
+          id: item.id,
+          status: { in: ['DRAFT', 'FAILED', 'PENDING'] },
+          targetAccount: item.targetAccount,
+          images: { equals: item.images == null ? Prisma.AnyNull : item.images },
+        },
         data: {
           title: uniqueTitle,
           status: 'QUEUED',
@@ -1613,6 +1678,11 @@ export const confirmBatchItems = async (req, res) => {
           mainProgress: 0,
         }
       });
+      if (!result.count) {
+        rejectedQrReview.push({ itemId: item.id, status: 'pending', pending: 0 });
+        continue;
+      }
+      for (const a of involved) plannedExtraByAccount.set(Number(a.id), Number(plannedExtraByAccount.get(Number(a.id)) || 0) + incomingMb);
       confirmed++;
       confirmedIds.push(item.id);
       if (uniqueTitle !== String(desired || '').trim()) {
@@ -1624,7 +1694,7 @@ export const confirmBatchItems = async (req, res) => {
       ? `Confirmados ${confirmed}. Rechazados por falta de espacio (tope 95 % en main o backup): ${rejectedOverLimit.length}`
       : undefined;
 
-    return res.json({ success: true, confirmed, confirmedIds, renamed, rejectedOverLimit, message });
+    return res.json({ success: true, confirmed, confirmedIds, renamed, rejectedOverLimit, rejectedQrReview, message });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
