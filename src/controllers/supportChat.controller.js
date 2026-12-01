@@ -1,13 +1,23 @@
-import { getSupportReply } from '../services/supportChat.service.js';
+import { getConversationReply, supportChatShortcuts } from '../services/supportChatConversation.service.js';
 import {
+  findSupportChatReply,
   listSupportChatConversations,
+  listRecentSupportChatTurns,
   listSupportChatTurns,
   saveSupportChatTurn,
 } from '../services/supportChatHistory.service.js';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const shortcuts = new Set(['models', 'download', 'premium', 'freebies']);
 const isUuid = (value) => typeof value === 'string' && uuid.test(value);
+const pendingReplies = new Map();
+
+async function answerSessionTurn({ sessionId, requestId, question, locale, topic }) {
+  const existing = await findSupportChatReply(sessionId, requestId);
+  if (existing) return existing;
+  const history = await listRecentSupportChatTurns(sessionId);
+  const reply = await getConversationReply(question, locale, topic, history);
+  return saveSupportChatTurn({ sessionId, requestId, question, reply, shortcut: supportChatShortcuts.has(topic) });
+}
 
 export async function reply(req, res) {
   const { message, locale, topic, sessionId, requestId } = req.body ?? {};
@@ -15,25 +25,23 @@ export async function reply(req, res) {
     return res.status(422).json({ error: 'Enter a message of 1 to 500 characters.' });
   }
 
-  if (sessionId === undefined && requestId === undefined) {
-    return res.json(getSupportReply(message, locale, topic));
-  }
-  if (!isUuid(sessionId) || !isUuid(requestId)) {
+  const stateless = sessionId === undefined && requestId === undefined;
+  if (!stateless && (!isUuid(sessionId) || !isUuid(requestId))) {
     return res.status(422).json({ error: 'Invalid chat session or request.' });
   }
 
   const question = message.trim();
   try {
-    const answer = await saveSupportChatTurn({
-      sessionId,
-      requestId,
-      question,
-      reply: getSupportReply(question, locale, topic),
-      shortcut: shortcuts.has(topic),
-    });
-    return res.json(answer);
+    if (stateless) return res.json(await getConversationReply(question, locale, topic));
+    const key = `${sessionId.toLowerCase()}:${requestId.toLowerCase()}`;
+    if (!pendingReplies.has(key)) {
+      const pending = answerSessionTurn({ sessionId, requestId, question, locale, topic })
+        .finally(() => pendingReplies.delete(key));
+      pendingReplies.set(key, pending);
+    }
+    return res.json(await pendingReplies.get(key));
   } catch (error) {
-    console.error('Could not save support chat turn:', error.code || error.name);
+    console.error('Could not answer support chat turn:', error.code || error.name);
     return res.status(503).json({ error: 'Chat temporarily unavailable.' });
   }
 }

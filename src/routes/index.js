@@ -31,6 +31,7 @@ import heroBannersRoutes, { publicHeroBannersRouter } from './heroBanners/index.
 import adminLicensesRoutes, { publicLicensesRouter } from './licenses/index.js';
 import reviewsRoutes, { adminReviewsRouter } from './reviews/index.js';
 import supportChatRoutes, { adminSupportChatRouter } from './supportChat/index.js';
+import { userSupportCasesRouter, adminSupportCasesRouter } from './supportCases/index.js';
 import { requireAuth, requireAdmin, requireAuthOrQueryToken } from '../middlewares/auth.js';
 import {
   createGiftCode, listGiftCodes, updateGiftCode, deleteGiftCode,
@@ -61,6 +62,7 @@ router.use('/admin/hero-banners', heroBannersRoutes);
 router.use('/hero-banners', publicHeroBannersRouter);
 
 router.use('/downloads', downloadsRoutes);
+router.use('/me/support-cases', userSupportCasesRouter);
 router.use('/me', meRoutes);
 router.use('/metrics', metricsRoutes);
 router.use('/track', trackRoutes);
@@ -81,6 +83,7 @@ router.use('/reviews', reviewsRoutes);
 router.use('/admin/reviews', adminReviewsRouter);
 router.use('/support-chat', supportChatRoutes);
 router.use('/admin/support-chat', adminSupportChatRouter);
+router.use('/admin/support-cases', adminSupportCasesRouter);
 router.use('/', telegramRoutes);
 
 // ─── Gift Codes ────────────────────────────────────────

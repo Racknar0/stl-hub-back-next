@@ -96,6 +96,7 @@ export const createBrokenReport = async (req, res) => {
 export const listBrokenReports = async (_req, res) => {
   try {
     const data = await prisma.brokenReport.findMany({
+      where: { OR: [{ supportCase: { is: null } }, { status: { in: ['NEW', 'IN_PROGRESS'] } }] },
       orderBy: { createdAt: 'desc' },
       select: { id: true, assetId: true, note: true, status: true, createdAt: true, ip: true, ua: true },
     })
@@ -121,8 +122,25 @@ export const deleteBrokenReportsByAsset = async (req, res) => {
     const assetId = Number.parseInt(req.params.assetId, 10)
     if (!assetId || assetId <= 0) return res.status(400).json({ ok: false, error: 'INVALID_INPUT' })
 
-    const result = await prisma.brokenReport.deleteMany({ where: { assetId } })
-    return res.json({ ok: true, deleted: result.count })
+    const result = await prisma.$transaction(async (tx) => {
+      const linked = await tx.brokenReport.findMany({
+        where: { assetId, supportCase: { isNot: null }, status: { in: ['NEW', 'IN_PROGRESS'] } },
+        select: { id: true, supportCase: { select: { id: true } } },
+      })
+      const deleted = await tx.brokenReport.deleteMany({ where: { assetId, supportCase: { is: null } } })
+      if (linked.length) {
+        await tx.brokenReport.updateMany({
+          where: { id: { in: linked.map((report) => report.id) } },
+          data: { status: 'RESOLVED' },
+        })
+        await tx.supportCase.updateMany({
+          where: { id: { in: linked.map((report) => report.supportCase.id) }, status: { not: 'RESOLVED' } },
+          data: { status: 'RESOLVED' },
+        })
+      }
+      return { deleted: deleted.count, resolved: linked.length }
+    })
+    return res.json({ ok: true, ...result })
   } catch (e) {
     console.error('deleteBrokenReportsByAsset error', e)
     return res.status(500).json({ ok: false, error: 'INTERNAL_ERROR' })
@@ -131,15 +149,22 @@ export const deleteBrokenReportsByAsset = async (req, res) => {
 
 export const updateBrokenReportStatus = async (req, res) => {
   try {
-  const id = Number.parseInt(req.params.id, 10)
+    const id = Number.parseInt(req.params.id, 10)
     const status = String(req.body?.status || '').trim().toUpperCase()
     const allowed = ['NEW','IN_PROGRESS','RESOLVED','REJECTED']
     if (!id || !allowed.includes(status)) return res.status(400).json({ ok: false, error: 'INVALID_INPUT' })
 
-    const updated = await prisma.brokenReport.update({
-      where: { id },
-      data: { status },
-      select: { id: true, status: true },
+    const updated = await prisma.$transaction(async (tx) => {
+      const report = await tx.brokenReport.update({
+        where: { id },
+        data: { status },
+        select: { id: true, status: true, supportCase: { select: { id: true } } },
+      })
+      if (report.supportCase) {
+        const caseStatus = { NEW: 'OPEN', IN_PROGRESS: 'IN_PROGRESS', RESOLVED: 'RESOLVED', REJECTED: 'RESOLVED' }[status]
+        await tx.supportCase.update({ where: { id: report.supportCase.id }, data: { status: caseStatus } })
+      }
+      return { id: report.id, status: report.status }
     })
     return res.json({ ok: true, data: updated })
   } catch (e) {
@@ -151,8 +176,18 @@ export const updateBrokenReportStatus = async (req, res) => {
 
 export const deleteBrokenReport = async (req, res) => {
   try {
-  const id = Number.parseInt(req.params.id, 10)
-  await prisma.brokenReport.delete({ where: { id } })
+    const id = Number.parseInt(req.params.id, 10)
+    await prisma.$transaction(async (tx) => {
+      const report = await tx.brokenReport.findUniqueOrThrow({
+        where: { id }, select: { supportCase: { select: { id: true } } },
+      })
+      if (!report.supportCase) {
+        await tx.brokenReport.delete({ where: { id } })
+        return
+      }
+      await tx.brokenReport.update({ where: { id }, data: { status: 'RESOLVED' } })
+      await tx.supportCase.update({ where: { id: report.supportCase.id }, data: { status: 'RESOLVED' } })
+    })
     return res.json({ ok: true })
   } catch (e) {
     if (e?.code === 'P2025') return res.status(404).json({ ok: false, error: 'NOT_FOUND' })

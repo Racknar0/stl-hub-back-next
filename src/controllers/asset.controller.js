@@ -2697,7 +2697,7 @@ export const searchAssets = async (req, res) => {
     // que los resultados aparezcan primero por nombre, luego por tags y al final
     // por categorías. Si qLower no existe mantendremos la paginación normal.
 
-    if (andArr.length) where.AND = andArr;
+    if (andArr.length) where.AND = [...(where.AND || []), ...andArr];
 
     // --- SELECT mínimo necesario + relaciones ---
     const select = {
@@ -2827,7 +2827,7 @@ export const searchAssets = async (req, res) => {
                     for (let i = 0; i < sugIds.length; i += BATCH) {
                         const chunk = sugIds.slice(i, i + BATCH);
                         const batch = await prisma.asset.findMany({
-                            where: { id: { in: chunk }, status: 'PUBLISHED', ...nsfwWhere },
+                            where: { ...where, id: { in: chunk } },
                             select: sugSelect,
                         });
                         allSugDb.push(...batch);
@@ -3129,7 +3129,7 @@ export const searchAssets = async (req, res) => {
                     for (let i = 0; i < sugIds.length; i += BATCH) {
                         const chunk = sugIds.slice(i, i + BATCH);
                         const batch = await prisma.asset.findMany({
-                            where: { id: { in: chunk }, status: 'PUBLISHED', ...nsfwWhere },
+                            where: { ...where, id: { in: chunk } },
                             select: sugSelect,
                         });
                         allSugDb.push(...batch);
@@ -4112,14 +4112,27 @@ export async function restoreAssetFromBackup(req, res) {
 
 async function resolveReportsAndNotify(assetId, assetTitle, newLink) {
   try {
-    const reports = await prisma.brokenReport.findMany({
-      where: { assetId, status: { in: ['NEW', 'IN_PROGRESS'] } },
-      select: { userId: true }
-    });
-
-    await prisma.brokenReport.updateMany({
-      where: { assetId, status: { in: ['NEW', 'IN_PROGRESS'] } },
-      data: { status: 'RESOLVED' }
+    const reports = await prisma.$transaction(async (tx) => {
+      const openReport = { assetId, status: { in: ['NEW', 'IN_PROGRESS'] } };
+      const pending = await tx.brokenReport.findMany({
+        where: openReport,
+        orderBy: { id: 'desc' },
+        select: { id: true, userId: true, supportCase: { select: { id: true } } },
+      });
+      if (!pending.length) return pending;
+      const { count } = await tx.brokenReport.updateMany({
+        where: { ...openReport, id: { in: pending.map((report) => report.id) } },
+        data: { status: 'RESOLVED' },
+      });
+      if (count === 0) return [];
+      const caseIds = pending.flatMap((report) => report.supportCase ? [report.supportCase.id] : []);
+      if (caseIds.length) {
+        await tx.supportCase.updateMany({
+          where: { id: { in: caseIds }, status: { not: 'RESOLVED' } },
+          data: { status: 'RESOLVED' },
+        });
+      }
+      return pending;
     });
 
     // Actualizar notificaciones de administración de tipo REPORT asociadas a este asset
@@ -4142,6 +4155,13 @@ async function resolveReportsAndNotify(assetId, assetTitle, newLink) {
     const userIds = Array.from(new Set(reports.map(r => r.userId).filter(Boolean)));
     if (userIds.length === 0) return;
 
+    const latestCaseByUser = new Map();
+    for (const report of reports) {
+      if (report.supportCase && !latestCaseByUser.has(report.userId)) {
+        latestCaseByUser.set(report.userId, report.supportCase.id);
+      }
+    }
+
     const users = await prisma.user.findMany({
       where: { id: { in: userIds } },
       select: { id: true, email: true, language: true }
@@ -4162,7 +4182,8 @@ async function resolveReportsAndNotify(assetId, assetTitle, newLink) {
           userId: u.id,
           title,
           body,
-          assetId
+          assetId,
+          supportCaseId: latestCaseByUser.get(u.id),
         }
       });
 

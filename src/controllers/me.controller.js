@@ -370,6 +370,7 @@ export const getMyNotifications = async (req, res) => {
           body: true,
           isRead: true,
           assetId: true,
+          supportCaseId: true,
           createdAt: true
         }
       })

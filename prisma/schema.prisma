@@ -67,6 +67,7 @@ model user {
 
   brokenReports     BrokenReport[]
   userNotifications UserNotification[]
+  supportCases      SupportCase[]
 
   // Opinión sobre la web (una por usuario)
   siteReview SiteReview?
@@ -269,6 +270,7 @@ model asset {
   imageHashes   AssetImageHash[]
   // Freebies diarios (tabla separada para no tocar asset en el cron)
   dailyFreebies dailyFreebie[]
+  supportCases  SupportCase[]
 
   @@index([accountId])
   @@index([status, createdAt(sort: Desc)])
@@ -422,6 +424,7 @@ model BrokenReport {
   ua        String?
   userId    Int?
   user      user?              @relation(fields: [userId], references: [id], onDelete: SetNull)
+  supportCase SupportCase?
 
   @@index([createdAt(sort: Desc)])
   @@index([assetId])
@@ -1070,9 +1073,12 @@ model UserNotification {
   body      String?  @db.LongText
   isRead    Boolean  @default(false)
   assetId   Int? // Opcional: enlace al asset restaurado
+  supportCaseId Int?
+  supportCase   SupportCase? @relation(fields: [supportCaseId], references: [id], onDelete: SetNull)
   createdAt DateTime @default(now())
 
   @@index([userId])
+  @@index([supportCaseId])
   @@index([createdAt(sort: Desc)])
   @@map("usernotification")
 }
@@ -1306,9 +1312,69 @@ model SupportChatTurn {
   locale        String   @db.VarChar(5)
   responseTopic String?  @db.VarChar(16)
   shortcut      Boolean  @default(false)
+  resultData    Json? // Resultados verificados y filtros usados para continuar la búsqueda
   createdAt     DateTime @default(now())
 
   @@unique([sessionId, requestId])
   @@index([sessionId, id])
   @@map("supportchatturn")
+}
+
+enum SupportCaseCategory {
+  DOWNLOAD
+  BROKEN_LINK
+  ACCOUNT
+  PAYMENT
+  OTHER
+}
+
+enum SupportCaseStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+}
+
+enum SupportCaseAuthor {
+  USER
+  ADMIN
+}
+
+/// Reporte privado de una cuenta, visible para su titular y el equipo de soporte.
+model SupportCase {
+  id             Int                 @id @default(autoincrement())
+  userId         Int
+  user           user                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  assetId        Int?
+  asset          asset?              @relation(fields: [assetId], references: [id], onDelete: SetNull)
+  brokenReportId Int?                @unique
+  brokenReport   BrokenReport?       @relation(fields: [brokenReportId], references: [id], onDelete: SetNull)
+  category       SupportCaseCategory
+  status         SupportCaseStatus   @default(OPEN)
+  subject        String              @db.VarChar(140)
+  requestId      String              @db.Char(36)
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+  messages       SupportCaseMessage[]
+  notifications  UserNotification[]
+
+  @@unique([userId, requestId])
+  @@index([userId, updatedAt, id])
+  @@index([status, updatedAt, id])
+  @@index([assetId])
+  @@map("supportcase")
+}
+
+/// Mensaje de un usuario o de soporte en un caso privado.
+model SupportCaseMessage {
+  id          Int               @id @default(autoincrement())
+  caseId      Int
+  supportCase SupportCase      @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  author      SupportCaseAuthor
+  body        String            @db.Text
+  requestId   String            @db.Char(36)
+  createdAt   DateTime          @default(now())
+
+  @@unique([caseId, author, requestId])
+  @@index([caseId, id])
+  @@map("supportcasemessage")
 }
