@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { inspectBatchQrImage } from './batchQrDetector.service.js';
+import { inspectBatchPhotoImage } from './batchPhotoOcr.service.js';
 
 const uploadsRoot = path.resolve('uploads');
 const dataDir = path.resolve('tmp', 'batch-qr');
@@ -118,7 +118,12 @@ function publicReview(record, status = null) {
   }));
   const pending = images.reduce((sum, image) => sum + image.findings.filter((finding) => finding.decision == null).length, 0);
   const corrected = images.reduce((sum, image) => sum + image.findings.filter((finding) => finding.decision === 'blur').length, 0);
-  const result = { status: status || (pending ? 'review' : 'ready'), pending, corrected, images, exclusions: record?.exclusions || [] };
+  const result = {
+    status: status || (pending ? 'review' : 'ready'),
+    pending, corrected, images,
+    exclusions: record?.exclusions || [],
+    textScanned: record?.textScanned === true,
+  };
   if (record?.error) result.error = record.error;
   return result;
 }
@@ -147,7 +152,7 @@ function pump() {
         const images = [];
         for (const relative of paths) {
           const first = await sourceInfo(relative, true);
-          const inspected = await inspectBatchQrImage(first.full);
+          const inspected = await inspectBatchPhotoImage(first.full);
           if (!Number.isSafeInteger(inspected.width) || inspected.width <= 0 ||
               !Number.isSafeInteger(inspected.height) || inspected.height <= 0 || !Array.isArray(inspected.findings)) {
             throw new Error('Dimensiones o hallazgos del detector inválidos');
@@ -157,22 +162,24 @@ function pump() {
               first.fingerprint.mtimeMs !== last.fingerprint.mtimeMs) throw new Error('La imagen cambió durante el análisis');
           const old = previous?.images?.find((image) => image.path === relative && image.fingerprint?.sha256 === first.fingerprint.sha256);
           const findings = (inspected.findings || []).map((finding, index) => {
-            if (!['decoded', 'possible'].includes(finding.kind) ||
+            if (!['decoded', 'possible', 'text'].includes(finding.kind) ||
                 !validBox(finding.box, inspected.width, inspected.height)) {
               throw new Error('Resultado del detector inválido');
             }
-            const id = crypto.createHash('sha256').update(JSON.stringify([relative, first.fingerprint.sha256, finding.kind, finding.box, index])).digest('hex').slice(0, 24);
+            const signature = [relative, first.fingerprint.sha256, finding.kind, finding.box, index];
+            if (finding.kind === 'text') signature.push(finding.text);
+            const id = crypto.createHash('sha256').update(JSON.stringify(signature)).digest('hex').slice(0, 24);
             const prior = old?.findings?.find((entry) => entry.id === id);
             const decision = finding.kind === 'decoded' ? 'blur' : (prior?.decision ?? null);
             const manualBox = validBox(prior?.manualBox, inspected.width, inspected.height) ? prior.manualBox : undefined;
-            return { id, kind: finding.kind, box: finding.box, decision, manualBox };
+            return { ...finding, id, decision, manualBox };
           });
           images.push({ path: relative, width: inspected.width, height: inspected.height, fingerprint: first.fingerprint, findings });
         }
-        await writeSidecar(job.id, { version: 1, itemId: job.id, required: previous?.required === true, exclusions: previous?.exclusions, images });
+        await writeSidecar(job.id, { version: 1, itemId: job.id, required: previous?.required === true, exclusions: previous?.exclusions, textScanned: true, images });
       } catch (error) {
         await writeSidecar(job.id, { version: 1, itemId: job.id, required: previous?.required === true, exclusions: previous?.exclusions,
-          images: previous?.images || [], requestedPaths: paths, error: String(error?.message || error) });
+          textScanned: previous?.textScanned, images: previous?.images || [], requestedPaths: paths, error: String(error?.message || error) });
       }
     }).catch((error) => console.error('[BATCH QR] Error guardando revisión:', error)).finally(() => {
       jobs.delete(job.id);
@@ -245,14 +252,15 @@ export async function requireBatchQrReviewForQueue(item, enqueue) {
   });
 }
 
-export async function retryBatchQrReview(item) {
+export async function retryBatchQrReview(item, { force = false, assertEditable } = {}) {
   const { id } = validateItem(item);
   return serialized(id, async () => {
     if (jobs.has(id)) return publicReview(await readSidecar(id), jobs.get(id));
     const record = await readSidecar(id);
-    if (record?.error) {
-      const { error, ...withoutError } = record;
-      await writeSidecar(id, withoutError);
+    if (force || record?.error) {
+      await assertEditable?.();
+      const { error, ...withoutError } = record || {};
+      if (record?.error) await writeSidecar(id, withoutError);
       await queueBatchQrReview(item);
       return publicReview(withoutError, 'pending');
     }
@@ -307,6 +315,7 @@ export async function excludeBatchGalleryImage(item, imagePath, assertEditable) 
       itemId: id,
       required: record?.required === true,
       exclusions: [...exclusions, { path: relative, sha256: source?.fingerprint.sha256 }],
+      textScanned: record?.textScanned,
       images: (record?.images || []).filter((image) => image.path !== relative),
     });
   });

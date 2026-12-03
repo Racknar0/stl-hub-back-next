@@ -32,6 +32,7 @@ import {
   clearBatchStopRequest,
 } from '../utils/batchProxySwitch.js'
 import { inspectBatchQrImage, blurBatchQrImage } from '../services/batchQrDetector.service.js'
+import { inspectBatchPhotoImage } from '../services/batchPhotoOcr.service.js'
 import { batchQrReviewRequired, getValidatedBatchQrReview, queueBatchQrReview } from '../services/batchQrReview.service.js'
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js'
 import { runCmd, attachAutoAcceptTerms, safeMkdir } from '../utils/megaCmd.js'
@@ -890,7 +891,7 @@ function getFileHash(filePath) {
 
 class BatchQrReviewRequired extends Error {
   constructor(images) {
-    super('Revisa los avisos de QR de esta fila antes de confirmar.')
+    super('Revisa los avisos de QR y texto de esta fila antes de confirmar.')
     this.images = images
   }
 }
@@ -936,8 +937,9 @@ async function extractImages(folderPath, slug, item, qrReview) {
         plans.set(file, { sha256, review })
         continue
       }
-      const discovered = await inspectBatchQrImage(source)
-      if (discovered.findings.some(finding => finding.kind === 'possible')) lateFindings.push(relative)
+      // Los lotes ya confirmados con el detector QR mantienen el análisis que aprobaron.
+      const discovered = await (qrReview.textScanned ? inspectBatchPhotoImage : inspectBatchQrImage)(source)
+      if (discovered.findings.some(finding => finding.kind !== 'decoded')) lateFindings.push(relative)
       const findings = discovered.findings.map(finding => ({ ...finding, decision: 'blur' }))
       plans.set(file, { sha256, review: { ...discovered, findings } })
     }

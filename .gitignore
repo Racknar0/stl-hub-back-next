@@ -32,3 +32,4 @@ data/sticky-notes.json
 # Test prod credentials and scripts
 test_prod/
 tmp/batch-qr/
+tmp/batch-ocr-venv/

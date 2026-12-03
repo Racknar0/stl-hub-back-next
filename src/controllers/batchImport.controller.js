@@ -1393,7 +1393,10 @@ export const retryBatchItemQr = async (req, res) => {
     if (!['DRAFT', 'FAILED', 'PENDING'].includes(item.status)) {
       return res.status(409).json({ success: false, message: 'El item no está disponible para revisión' });
     }
-    return res.json({ success: true, review: await retryBatchQrReview(item) });
+    return res.json({
+      success: true,
+      review: await retryBatchQrReview(item, { force: req.body?.force === true, assertEditable: () => assertBatchPhotoEditable(id) }),
+    });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }

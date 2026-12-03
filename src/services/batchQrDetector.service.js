@@ -24,7 +24,7 @@ function getReader() {
   return modulePromise
 }
 
-function boundedBox(points, scaleX, scaleY, width, height) {
+export function boundedBox(points, scaleX, scaleY, width, height) {
   const x = points.map(point => point?.x * scaleX)
   const y = points.map(point => point?.y * scaleY)
   if (![...x, ...y].every(Number.isFinite)) return null
