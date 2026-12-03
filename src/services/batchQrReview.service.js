@@ -15,17 +15,31 @@ function validateItem(item) {
   const id = Number(item?.id);
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Item inválido');
   if (item.images != null && !Array.isArray(item.images)) throw new Error('Lista de imágenes inválida');
-  const paths = (item.images || []).map((image) => {
-    if (typeof image !== 'string' || !image.trim()) throw new Error('Ruta de imagen inválida');
-    const relative = image.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/^uploads\//i, '');
-    if (!relative || relative.split('/').some((part) => !part || part === '.' || part === '..')) {
-      throw new Error('Ruta de imagen inválida');
-    }
-    const full = path.resolve(uploadsRoot, relative);
-    if (!full.startsWith(uploadsRoot + path.sep)) throw new Error('Ruta fuera de uploads');
-    return relative;
-  });
+  const paths = (item.images || []).map(normalizeBatchImagePath);
   return { id, paths: [...new Set(paths)] };
+}
+
+export function normalizeBatchImagePath(image) {
+  if (typeof image !== 'string' || !image.trim()) throw new Error('Ruta de imagen inválida');
+  const relative = image.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/^uploads\//i, '');
+  if (!relative || relative.split('/').some((part) => !part || part === '.' || part === '..')) {
+    throw new Error('Ruta de imagen inválida');
+  }
+  const full = path.resolve(uploadsRoot, relative);
+  if (!full.startsWith(uploadsRoot + path.sep)) throw new Error('Ruta fuera de uploads');
+  return relative;
+}
+
+function visiblePaths(paths, record) {
+  if (!record?.exclusions?.length) return paths;
+  const excluded = new Set(record.exclusions.map((image) => image.path));
+  return paths.filter((relative) => !excluded.has(relative));
+}
+
+function validBox(box, width, height) {
+  return box && ['left', 'top', 'width', 'height'].every((key) => Number.isSafeInteger(box[key])) &&
+    box.left >= 0 && box.top >= 0 && box.width > 0 && box.height > 0 &&
+    box.left + box.width <= width && box.top + box.height <= height;
 }
 
 function fileFor(id) {
@@ -97,10 +111,14 @@ function samePaths(record, paths) {
 }
 
 function publicReview(record, status = null) {
-  const images = record?.images || [];
+  const images = (record?.images || []).map((image) => ({
+    ...image,
+    findings: image.findings.map((finding) => finding.manualBox
+      ? { ...finding, detectedBox: finding.box, box: finding.manualBox } : finding),
+  }));
   const pending = images.reduce((sum, image) => sum + image.findings.filter((finding) => finding.decision == null).length, 0);
   const corrected = images.reduce((sum, image) => sum + image.findings.filter((finding) => finding.decision === 'blur').length, 0);
-  const result = { status: status || (pending ? 'review' : 'ready'), pending, corrected, images };
+  const result = { status: status || (pending ? 'review' : 'ready'), pending, corrected, images, exclusions: record?.exclusions || [] };
   if (record?.error) result.error = record.error;
   return result;
 }
@@ -124,9 +142,10 @@ function pump() {
     jobs.set(job.id, 'scanning');
     serialized(job.id, async () => {
       const previous = await readSidecar(job.id);
+      const paths = visiblePaths(job.paths, previous);
       try {
         const images = [];
-        for (const relative of job.paths) {
+        for (const relative of paths) {
           const first = await sourceInfo(relative, true);
           const inspected = await inspectBatchQrImage(first.full);
           if (!Number.isSafeInteger(inspected.width) || inspected.width <= 0 ||
@@ -138,22 +157,22 @@ function pump() {
               first.fingerprint.mtimeMs !== last.fingerprint.mtimeMs) throw new Error('La imagen cambió durante el análisis');
           const old = previous?.images?.find((image) => image.path === relative && image.fingerprint?.sha256 === first.fingerprint.sha256);
           const findings = (inspected.findings || []).map((finding, index) => {
-            if (!['decoded', 'possible'].includes(finding.kind) || !finding.box ||
-                !['left', 'top', 'width', 'height'].every((key) => Number.isSafeInteger(finding.box[key])) ||
-                finding.box.left < 0 || finding.box.top < 0 || finding.box.width <= 0 || finding.box.height <= 0 ||
-                finding.box.left + finding.box.width > inspected.width ||
-                finding.box.top + finding.box.height > inspected.height) {
+            if (!['decoded', 'possible'].includes(finding.kind) ||
+                !validBox(finding.box, inspected.width, inspected.height)) {
               throw new Error('Resultado del detector inválido');
             }
             const id = crypto.createHash('sha256').update(JSON.stringify([relative, first.fingerprint.sha256, finding.kind, finding.box, index])).digest('hex').slice(0, 24);
-            const decision = finding.kind === 'decoded' ? 'blur' : (old?.findings?.find((entry) => entry.id === id)?.decision ?? null);
-            return { id, kind: finding.kind, box: finding.box, decision };
+            const prior = old?.findings?.find((entry) => entry.id === id);
+            const decision = finding.kind === 'decoded' ? 'blur' : (prior?.decision ?? null);
+            const manualBox = validBox(prior?.manualBox, inspected.width, inspected.height) ? prior.manualBox : undefined;
+            return { id, kind: finding.kind, box: finding.box, decision, manualBox };
           });
           images.push({ path: relative, width: inspected.width, height: inspected.height, fingerprint: first.fingerprint, findings });
         }
-        await writeSidecar(job.id, { version: 1, itemId: job.id, required: previous?.required === true, images });
+        await writeSidecar(job.id, { version: 1, itemId: job.id, required: previous?.required === true, exclusions: previous?.exclusions, images });
       } catch (error) {
-        await writeSidecar(job.id, { version: 1, itemId: job.id, required: previous?.required === true, images: previous?.images || [], requestedPaths: job.paths, error: String(error?.message || error) });
+        await writeSidecar(job.id, { version: 1, itemId: job.id, required: previous?.required === true, exclusions: previous?.exclusions,
+          images: previous?.images || [], requestedPaths: paths, error: String(error?.message || error) });
       }
     }).catch((error) => console.error('[BATCH QR] Error guardando revisión:', error)).finally(() => {
       jobs.delete(job.id);
@@ -176,14 +195,15 @@ async function inspectSaved(item, checkHash = false) {
   let record;
   try {
     record = await readSidecar(id);
+    const activePaths = visiblePaths(paths, record);
     if (jobs.has(id)) return publicReview(record, jobs.get(id));
-    if (record?.error && (samePaths(record, paths) ||
-        JSON.stringify(record.requestedPaths) === JSON.stringify(paths))) return publicReview(record, 'error');
-    if (await recordIsCurrent(record, paths, checkHash)) return publicReview(record);
+    if (record?.error && (samePaths(record, activePaths) ||
+        JSON.stringify(record.requestedPaths) === JSON.stringify(activePaths))) return publicReview(record, 'error');
+    if (await recordIsCurrent(record, activePaths, checkHash)) return publicReview(record);
     await queueBatchQrReview(item);
-    return publicReview(null, 'pending');
+    return publicReview({ exclusions: record?.exclusions }, 'pending');
   } catch (error) {
-    return { status: 'error', pending: 0, corrected: 0, images: [], error: String(error?.message || error) };
+    return publicReview({ exclusions: record?.exclusions, error: String(error?.message || error) }, 'error');
   }
 }
 
@@ -192,8 +212,13 @@ export async function getBatchQrReview(item) {
 }
 
 export async function getBatchQrReviewSummary(item) {
-  const { status, pending, corrected } = await getBatchQrReview(item);
-  return { status, pending, corrected };
+  const { status, pending, corrected, exclusions } = await getBatchQrReview(item);
+  return { status, pending, corrected, excludedPaths: exclusions.map((image) => image.path) };
+}
+
+export async function getBatchGalleryExcludedPaths(item) {
+  const record = await readSidecar(Number(item.id));
+  return record?.exclusions?.map((image) => image.path) || [];
 }
 
 export async function getValidatedBatchQrReview(item) {
@@ -207,7 +232,7 @@ export async function batchQrReviewRequired(item) {
   return record?.required === true;
 }
 
-export async function requireBatchQrReviewForQueue(item) {
+export async function requireBatchQrReviewForQueue(item, enqueue) {
   const { id } = validateItem(item);
   return serialized(id, async () => {
     const review = await inspectSaved(item, true);
@@ -216,7 +241,7 @@ export async function requireBatchQrReviewForQueue(item) {
     const record = await readSidecar(id);
     if (!record) return { status: 'pending', pending: 0, corrected: 0, images: [] };
     await writeSidecar(id, { ...record, required: true });
-    return review;
+    return enqueue ? { ...review, queueUpdate: await enqueue() } : review;
   });
 }
 
@@ -235,21 +260,56 @@ export async function retryBatchQrReview(item) {
   });
 }
 
-export async function decideBatchQrFinding(item, body) {
+export async function decideBatchQrFinding(item, body, assertEditable) {
   const { id, paths } = validateItem(item);
   if (!body || typeof body.path !== 'string' || typeof body.findingId !== 'string' ||
       !['blur', 'discard'].includes(body.decision)) throw new Error('Decisión inválida');
   return serialized(id, async () => {
     const record = await readSidecar(id);
-    if (!record || jobs.has(id) || !await recordIsCurrent(record, paths, true)) {
+    if (!record || jobs.has(id) || !await recordIsCurrent(record, visiblePaths(paths, record), true)) {
       throw new Error('La revisión cambió; vuelve a cargarla');
     }
     const image = record.images.find((entry) => entry.path === body.path);
     const finding = image?.findings.find((entry) => entry.id === body.findingId);
     if (!finding) throw new Error('Hallazgo no encontrado');
     if (finding.kind === 'decoded' && body.decision !== 'blur') throw new Error('Un QR leído debe difuminarse');
+    if (body.box !== undefined) {
+      if (body.decision !== 'blur' || !validBox(body.box, image.width, image.height)) {
+        throw new Error('Dibuja un recuadro válido dentro de la imagen');
+      }
+      const { left, top, width, height } = body.box;
+      finding.manualBox = { left, top, width, height };
+    }
+    await assertEditable?.();
     finding.decision = body.decision;
     await writeSidecar(id, record);
     return publicReview(record);
   });
+}
+
+export async function excludeBatchGalleryImage(item, imagePath, assertEditable) {
+  const { id, paths } = validateItem(item);
+  const relative = normalizeBatchImagePath(imagePath);
+  if (!paths.includes(relative)) throw new Error('La imagen no pertenece a este modelo');
+
+  await serialized(id, async () => {
+    const record = await readSidecar(id);
+    const exclusions = record?.exclusions || [];
+    if (exclusions.some((image) => image.path === relative)) return;
+
+    const source = await sourceInfo(relative, true).catch((error) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    await assertEditable?.();
+    await writeSidecar(id, {
+      version: 1,
+      itemId: id,
+      required: record?.required === true,
+      exclusions: [...exclusions, { path: relative, sha256: source?.fingerprint.sha256 }],
+      images: (record?.images || []).filter((image) => image.path !== relative),
+    });
+  });
+
+  return getBatchQrReview(item);
 }

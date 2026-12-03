@@ -65,7 +65,8 @@ function intersects(a, b) {
 }
 
 export async function blurBatchQrImage(input, { width, height, findings }) {
-  const regions = findings.filter(finding => finding.decision === 'blur').map(({ box }) => {
+  const approved = findings.filter(finding => finding.decision === 'blur')
+  const regions = approved.map(({ box }) => {
     const pad = Math.max(8, Math.ceil(Math.max(box.width, box.height) * 0.18))
     return boundedBox([
       { x: box.left - pad, y: box.top - pad },
@@ -75,6 +76,10 @@ export async function blurBatchQrImage(input, { width, height, findings }) {
   if (!regions.length) return null
   if (regions.some(region => !region)) throw new Error('La zona a desenfocar no es válida')
 
+  const verificationRegions = [
+    ...regions,
+    ...approved.filter(finding => finding.kind === 'decoded' && finding.detectedBox).map(finding => finding.detectedBox),
+  ]
   const original = await sharp(input, inputOptions).rotate().png().toBuffer()
   for (const strength of [0.32, 0.65]) {
     const layers = []
@@ -86,7 +91,7 @@ export async function blurBatchQrImage(input, { width, height, findings }) {
     const edited = await sharp(original, inputOptions).composite(layers).png().toBuffer()
     const review = await inspectBatchQrImage(edited)
     const stillReadable = review.findings.some(finding =>
-      finding.kind === 'decoded' && regions.some(region => intersects(region, finding.box)))
+      finding.kind === 'decoded' && verificationRegions.some(region => intersects(region, finding.box)))
     if (!stillReadable) return edited
   }
   throw new Error('Un QR se sigue leyendo después del desenfoque')

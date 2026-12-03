@@ -9,7 +9,7 @@ import { extractArchiveWithFallback, isUnsupportedArchiveMethodError } from '../
 import sharp from 'sharp';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
 import { batchAccountLimitMb, batchAccountFreeMb, isActiveBatchBackup } from '../utils/batchAccountCapacity.js';
-import { getBatchQrReview, getBatchQrReviewSummary, requireBatchQrReviewForQueue, decideBatchQrFinding, queueBatchQrReview, retryBatchQrReview } from '../services/batchQrReview.service.js';
+import { getBatchQrReview, getBatchQrReviewSummary, requireBatchQrReviewForQueue, decideBatchQrFinding, queueBatchQrReview, retryBatchQrReview, excludeBatchGalleryImage, normalizeBatchImagePath, getBatchGalleryExcludedPaths } from '../services/batchQrReview.service.js';
 
 const prisma = new PrismaClient();
 const UPLOADS_DIR = path.resolve('uploads');
@@ -1321,7 +1321,11 @@ export const getBatchQueue = async (req, res) => {
       const qrReview = ['DRAFT', 'FAILED', 'PENDING', 'QUEUED'].includes(item.status)
         ? await getBatchQrReviewSummary(item)
         : null;
-      items.push({ ...item, qrReview });
+      const excluded = new Set(qrReview?.excludedPaths ?? await getBatchGalleryExcludedPaths(item));
+      const images = excluded.size && Array.isArray(item.images)
+        ? item.images.filter((image) => !excluded.has(normalizeBatchImagePath(image)))
+        : item.images;
+      items.push({ ...item, images, qrReview });
     }
     return res.json({ success: true, items });
   } catch (error) {
@@ -1341,6 +1345,29 @@ export const getBatchItemQr = async (req, res) => {
   }
 };
 
+async function assertBatchPhotoEditable(id) {
+  const current = await prisma.batchImportItem.findUnique({ where: { id }, select: { status: true } });
+  if (!current || !['DRAFT', 'FAILED', 'PENDING'].includes(current.status)) {
+    throw new Error('El modelo ya no se puede editar');
+  }
+}
+
+export const excludeBatchItemGalleryImage = async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ success: false, message: 'id inválido' });
+    const item = await prisma.batchImportItem.findUnique({ where: { id } });
+    if (!item) return res.status(404).json({ success: false, message: 'Item no encontrado' });
+    if (!['DRAFT', 'FAILED', 'PENDING'].includes(item.status)) {
+      return res.status(409).json({ success: false, message: 'El modelo ya no se puede editar' });
+    }
+    const review = await excludeBatchGalleryImage(item, req.body?.path, () => assertBatchPhotoEditable(id));
+    return res.json({ success: true, review });
+  } catch (error) {
+    return res.status(400).json({ success: false, message: error.message });
+  }
+};
+
 export const decideBatchItemQr = async (req, res) => {
   try {
     const id = Number(req.params.id);
@@ -1350,7 +1377,7 @@ export const decideBatchItemQr = async (req, res) => {
     if (!['DRAFT', 'FAILED', 'PENDING'].includes(item.status)) {
       return res.status(409).json({ success: false, message: 'El item no está disponible para revisión' });
     }
-    const review = await decideBatchQrFinding(item, req.body);
+    const review = await decideBatchQrFinding(item, req.body, () => assertBatchPhotoEditable(id));
     return res.json({ success: true, review });
   } catch (error) {
     return res.status(400).json({ success: false, message: error.message });
@@ -1629,55 +1656,58 @@ export const confirmBatchItems = async (req, res) => {
       if (!item.targetAccount) continue;
       if (!['DRAFT', 'FAILED', 'PENDING'].includes(item.status)) continue;
 
-      const qrReview = await requireBatchQrReviewForQueue(item);
+      const qrReview = await requireBatchQrReviewForQueue(item, async () => {
+        const accountId = Number(item.targetAccount || 0);
+        const acc = accountById.get(accountId);
+        if (!acc) return null;
+
+        const incomingMb = Number(item.pesoMB || 0);
+        const involved = involvedAccounts(acc);
+        // Debe caber en la main y en cada backup activo sin pasar del 95 % de su tamaño real
+        const blocker = involved.find((a) => incomingMb > batchAccountFreeMb(a, plannedExtraByAccount.get(Number(a.id)) || 0));
+
+        if (blocker) {
+          const usedMb = Number(blocker.storageUsedMB || 0);
+          const plannedMb = Number(plannedExtraByAccount.get(Number(blocker.id)) || 0);
+          rejectedOverLimit.push({
+            itemId: item.id,
+            accountId,
+            accountAlias: acc.alias,
+            blockedByAlias: blocker.alias,
+            usedMb,
+            incomingMb,
+            projectedMb: usedMb + plannedMb + incomingMb,
+            limitMb: batchAccountLimitMb(blocker.storageTotalMB),
+          });
+          return null;
+        }
+        const desired = item.title || item.titleEn || item.folderName || `Asset ${item.id}`;
+        const uniqueTitle = await ensureUniqueBatchTitle(desired, reservedKeys);
+
+        const result = await prisma.batchImportItem.updateMany({
+          where: {
+            id: item.id,
+            status: { in: ['DRAFT', 'FAILED', 'PENDING'] },
+            targetAccount: item.targetAccount,
+            images: { equals: item.images == null ? Prisma.AnyNull : item.images },
+          },
+          data: {
+            title: uniqueTitle,
+            status: 'QUEUED',
+            error: null,
+            mainStatus: 'PENDING',
+            backupStatus: 'PENDING',
+            mainProgress: 0,
+          }
+        });
+        return { result, incomingMb, involved, uniqueTitle };
+      });
       if (qrReview.status !== 'ready') {
         rejectedQrReview.push({ itemId: item.id, status: qrReview.status, pending: qrReview.pending });
         continue;
       }
-
-      const accountId = Number(item.targetAccount || 0);
-      const acc = accountById.get(accountId);
-      if (!acc) continue;
-
-      const incomingMb = Number(item.pesoMB || 0);
-      const involved = involvedAccounts(acc);
-      // Debe caber en la main y en cada backup activo sin pasar del 95 % de su tamaño real
-      const blocker = involved.find((a) => incomingMb > batchAccountFreeMb(a, plannedExtraByAccount.get(Number(a.id)) || 0));
-
-      if (blocker) {
-        const usedMb = Number(blocker.storageUsedMB || 0);
-        const plannedMb = Number(plannedExtraByAccount.get(Number(blocker.id)) || 0);
-        rejectedOverLimit.push({
-          itemId: item.id,
-          accountId,
-          accountAlias: acc.alias,
-          blockedByAlias: blocker.alias,
-          usedMb,
-          incomingMb,
-          projectedMb: usedMb + plannedMb + incomingMb,
-          limitMb: batchAccountLimitMb(blocker.storageTotalMB),
-        });
-        continue;
-      }
-      const desired = item.title || item.titleEn || item.folderName || `Asset ${item.id}`;
-      const uniqueTitle = await ensureUniqueBatchTitle(desired, reservedKeys);
-
-      const result = await prisma.batchImportItem.updateMany({
-        where: {
-          id: item.id,
-          status: { in: ['DRAFT', 'FAILED', 'PENDING'] },
-          targetAccount: item.targetAccount,
-          images: { equals: item.images == null ? Prisma.AnyNull : item.images },
-        },
-        data: {
-          title: uniqueTitle,
-          status: 'QUEUED',
-          error: null,
-          mainStatus: 'PENDING',
-          backupStatus: 'PENDING',
-          mainProgress: 0,
-        }
-      });
+      if (!qrReview.queueUpdate) continue;
+      const { result, incomingMb, involved, uniqueTitle } = qrReview.queueUpdate;
       if (!result.count) {
         rejectedQrReview.push({ itemId: item.id, status: 'pending', pending: 0 });
         continue;

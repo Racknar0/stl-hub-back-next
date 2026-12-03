@@ -882,7 +882,7 @@ async function recompressFolder(folderPath, outputPath, folderBytes = folderSize
 function getFileHash(filePath) {
   try {
     const buffer = fs.readFileSync(filePath)
-    return crypto.createHash('md5').update(buffer).digest('hex')
+    return crypto.createHash('sha256').update(buffer).digest('hex')
   } catch {
     return null
   }
@@ -900,10 +900,16 @@ async function extractImages(folderPath, slug, item, qrReview) {
   const saved = []
   if (!allImages.length) return saved
 
+  const excluded = qrReview?.exclusions || []
+  const excludedPaths = new Set(excluded.map(image => image.path))
+  const excludedHashes = new Set(excluded.map(image => image.sha256).filter(Boolean))
   const seenHashes = new Set()
   const images = []
   for (const img of allImages) {
+    const relative = path.relative(UPLOADS_DIR, img).split(path.sep).join('/')
+    if (excludedPaths.has(relative)) continue
     const hash = getFileHash(img)
+    if (excludedHashes.has(hash)) continue
     if (hash) {
       if (seenHashes.has(hash)) {
         console.log(`[BATCH][IMG][DEDUPE] Omitiendo imagen duplicada: ${path.basename(img)}`)
