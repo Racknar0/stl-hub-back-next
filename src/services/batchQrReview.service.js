@@ -204,6 +204,10 @@ async function inspectSaved(item, checkHash = false) {
     record = await readSidecar(id);
     const activePaths = visiblePaths(paths, record);
     if (jobs.has(id)) return publicReview(record, jobs.get(id));
+    if (record?.rescanRequested) {
+      await queueBatchQrReview(item);
+      return publicReview(record, 'pending');
+    }
     if (record?.error && (samePaths(record, activePaths) ||
         JSON.stringify(record.requestedPaths) === JSON.stringify(activePaths))) return publicReview(record, 'error');
     if (await recordIsCurrent(record, activePaths, checkHash)) return publicReview(record);
@@ -241,6 +245,8 @@ export async function batchQrReviewRequired(item) {
 
 export async function requireBatchQrReviewForQueue(item, enqueue) {
   const { id } = validateItem(item);
+  const runningStatus = jobs.get(id);
+  if (runningStatus) return publicReview(await readSidecar(id), runningStatus);
   return serialized(id, async () => {
     const review = await inspectSaved(item, true);
     if (review.status !== 'ready') return review;
@@ -254,18 +260,37 @@ export async function requireBatchQrReviewForQueue(item, enqueue) {
 
 export async function retryBatchQrReview(item, { force = false, assertEditable } = {}) {
   const { id } = validateItem(item);
+  const runningStatus = jobs.get(id);
+  if (runningStatus) return publicReview(await readSidecar(id), runningStatus);
   return serialized(id, async () => {
     if (jobs.has(id)) return publicReview(await readSidecar(id), jobs.get(id));
     const record = await readSidecar(id);
     if (force || record?.error) {
       await assertEditable?.();
       const { error, ...withoutError } = record || {};
-      if (record?.error) await writeSidecar(id, withoutError);
+      const requested = { version: 1, itemId: id, images: [], ...withoutError, rescanRequested: true };
+      await writeSidecar(id, requested);
       await queueBatchQrReview(item);
-      return publicReview(withoutError, 'pending');
+      return publicReview(requested, 'pending');
     }
     return inspectSaved(item);
   });
+}
+
+export async function rescanBatchPhotos(items, assertEditable) {
+  const itemIds = [];
+  const failedIds = [];
+  for (const item of items) {
+    if (!Array.isArray(item.images) || item.images.length === 0) continue;
+    try {
+      await retryBatchQrReview(item, { force: true, assertEditable: () => assertEditable(item.id) });
+      itemIds.push(item.id);
+    } catch (error) {
+      failedIds.push(item.id);
+      console.warn('[BATCH QR] No se pudo programar el reescaneo del item', item.id, error.message);
+    }
+  }
+  return { itemIds, failedIds };
 }
 
 export async function decideBatchQrFinding(item, body, assertEditable) {
@@ -316,6 +341,7 @@ export async function excludeBatchGalleryImage(item, imagePath, assertEditable) 
       required: record?.required === true,
       exclusions: [...exclusions, { path: relative, sha256: source?.fingerprint.sha256 }],
       textScanned: record?.textScanned,
+      rescanRequested: record?.rescanRequested,
       images: (record?.images || []).filter((image) => image.path !== relative),
     });
   });

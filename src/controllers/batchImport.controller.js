@@ -9,7 +9,7 @@ import { extractArchiveWithFallback, isUnsupportedArchiveMethodError } from '../
 import sharp from 'sharp';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
 import { batchAccountLimitMb, batchAccountFreeMb, isActiveBatchBackup } from '../utils/batchAccountCapacity.js';
-import { getBatchQrReview, getBatchQrReviewSummary, requireBatchQrReviewForQueue, decideBatchQrFinding, queueBatchQrReview, retryBatchQrReview, excludeBatchGalleryImage, normalizeBatchImagePath, getBatchGalleryExcludedPaths } from '../services/batchQrReview.service.js';
+import { getBatchQrReview, getBatchQrReviewSummary, requireBatchQrReviewForQueue, decideBatchQrFinding, queueBatchQrReview, retryBatchQrReview, rescanBatchPhotos, excludeBatchGalleryImage, normalizeBatchImagePath, getBatchGalleryExcludedPaths } from '../services/batchQrReview.service.js';
 
 const prisma = new PrismaClient();
 const UPLOADS_DIR = path.resolve('uploads');
@@ -1345,9 +1345,11 @@ export const getBatchItemQr = async (req, res) => {
   }
 };
 
+const PHOTO_EDITABLE_STATUSES = ['DRAFT', 'FAILED', 'PENDING'];
+
 async function assertBatchPhotoEditable(id) {
   const current = await prisma.batchImportItem.findUnique({ where: { id }, select: { status: true } });
-  if (!current || !['DRAFT', 'FAILED', 'PENDING'].includes(current.status)) {
+  if (!current || !PHOTO_EDITABLE_STATUSES.includes(current.status)) {
     throw new Error('El modelo ya no se puede editar');
   }
 }
@@ -1381,6 +1383,25 @@ export const decideBatchItemQr = async (req, res) => {
     return res.json({ success: true, review });
   } catch (error) {
     return res.status(400).json({ success: false, message: error.message });
+  }
+};
+
+export const rescanBatchItemPhotos = async (req, res) => {
+  try {
+    const { itemIds } = req.body || {};
+    if (!Array.isArray(itemIds) || itemIds.length === 0 ||
+        itemIds.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+      return res.status(400).json({ success: false, message: 'itemIds inválido' });
+    }
+    const items = await prisma.batchImportItem.findMany({
+      where: { id: { in: [...new Set(itemIds)] }, status: { in: PHOTO_EDITABLE_STATUSES } },
+      select: { id: true, images: true },
+      orderBy: { id: 'asc' },
+    });
+    const result = await rescanBatchPhotos(items, assertBatchPhotoEditable);
+    return res.status(202).json({ success: true, ...result });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
   }
 };
 
