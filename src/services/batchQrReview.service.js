@@ -110,6 +110,15 @@ function samePaths(record, paths) {
     record.images.every((image, index) => image.path === paths[index]);
 }
 
+export function normalizeBatchQrHandle(text) {
+  const match = typeof text === 'string' && text.trim().match(/^@\s*([a-z0-9_]{4,32})$/i);
+  return match ? '@' + match[1].toLowerCase() : null;
+}
+
+function pendingHandle(finding) {
+  return finding.kind === 'text' && finding.decision == null ? normalizeBatchQrHandle(finding.text) : null;
+}
+
 function publicReview(record, status = null) {
   const images = (record?.images || []).map((image) => ({
     ...image,
@@ -118,9 +127,16 @@ function publicReview(record, status = null) {
   }));
   const pending = images.reduce((sum, image) => sum + image.findings.filter((finding) => finding.decision == null).length, 0);
   const corrected = images.reduce((sum, image) => sum + image.findings.filter((finding) => finding.decision === 'blur').length, 0);
+  const pendingHandles = {};
+  for (const image of images) {
+    for (const finding of image.findings) {
+      const handle = pendingHandle(finding);
+      if (handle) pendingHandles[handle] = (pendingHandles[handle] || 0) + 1;
+    }
+  }
   const result = {
     status: status || (pending ? 'review' : 'ready'),
-    pending, corrected, images,
+    pending, corrected, images, pendingHandles,
     exclusions: record?.exclusions || [],
     textScanned: record?.textScanned === true,
   };
@@ -222,9 +238,12 @@ export async function getBatchQrReview(item) {
   return inspectSaved(item);
 }
 
+function summarizeReview({ status, pending, corrected, exclusions, pendingHandles }) {
+  return { status, pending, corrected, pendingHandles, excludedPaths: exclusions.map((image) => image.path) };
+}
+
 export async function getBatchQrReviewSummary(item) {
-  const { status, pending, corrected, exclusions } = await getBatchQrReview(item);
-  return { status, pending, corrected, excludedPaths: exclusions.map((image) => image.path) };
+  return summarizeReview(await getBatchQrReview(item));
 }
 
 export async function getBatchGalleryExcludedPaths(item) {
@@ -313,31 +332,86 @@ export async function rescanBatchPhotos(items, assertEditable) {
   return { itemIds, failedIds };
 }
 
-export async function decideBatchQrFinding(item, body, assertEditable) {
+async function editBatchQrRecord(item, assertEditable, edit) {
   const { id, paths } = validateItem(item);
-  if (!body || typeof body.path !== 'string' || typeof body.findingId !== 'string' ||
-      !['blur', 'discard'].includes(body.decision)) throw new Error('Decisión inválida');
+  const running = jobs.get(id);
+  if (running) throw new Error('La revisión de fotos está en curso');
   return serialized(id, async () => {
     const record = await readSidecar(id);
-    if (!record || jobs.has(id) || !await recordIsCurrent(record, visiblePaths(paths, record), true)) {
+    if (!record || jobs.has(id) || record.rescanRequested ||
+        !await recordIsCurrent(record, visiblePaths(paths, record), true)) {
       throw new Error('La revisión cambió; vuelve a cargarla');
     }
-    const image = record.images.find((entry) => entry.path === body.path);
-    const finding = image?.findings.find((entry) => entry.id === body.findingId);
-    if (!finding) throw new Error('Hallazgo no encontrado');
-    if (finding.kind === 'decoded' && body.decision !== 'blur') throw new Error('Un QR leído debe difuminarse');
+    const changed = edit(record);
+    if (changed) {
+      await assertEditable?.();
+      await writeSidecar(id, record);
+    }
+    return { changed, review: publicReview(record) };
+  });
+}
+
+export async function decideBatchQrFinding(item, body, assertEditable) {
+  if (!body || !['blur', 'discard'].includes(body.decision)) throw new Error('Decisión inválida');
+  const isGroup = Array.isArray(body.findingIds);
+  const ids = new Set(isGroup ? body.findingIds : [body.findingId]);
+  if (!ids.size || [...ids].some((id) => typeof id !== 'string' || !id) ||
+      (body.path !== undefined && typeof body.path !== 'string') ||
+      (body.path === undefined && (!isGroup || body.decision !== 'blur' || body.box !== undefined))) {
+    throw new Error('Decisión inválida');
+  }
+
+  const { review } = await editBatchQrRecord(item, assertEditable, (record) => {
+    const images = body.path === undefined ? record.images : record.images.filter((image) => image.path === body.path);
+    const findings = images.flatMap((image) => image.findings.filter((finding) => ids.has(finding.id)));
+    if (findings.length !== ids.size) throw new Error('La revisión cambió; vuelve a cargarla');
+    if (body.decision === 'discard' && findings.some((finding) => finding.kind === 'decoded')) {
+      throw new Error('Un QR leído debe difuminarse');
+    }
+
     if (body.box !== undefined) {
+      const [image] = images;
       if (body.decision !== 'blur' || !validBox(body.box, image.width, image.height)) {
         throw new Error('Dibuja un recuadro válido dentro de la imagen');
       }
       const { left, top, width, height } = body.box;
-      finding.manualBox = { left, top, width, height };
+      for (const finding of findings) {
+        // Una zona ajustada corresponde a todos los hallazgos activos del sello.
+        if (isGroup && finding.decision === 'discard') continue;
+        finding.manualBox = { left, top, width, height };
+        finding.decision = 'blur';
+      }
+      return true;
     }
-    await assertEditable?.();
-    finding.decision = body.decision;
-    await writeSidecar(id, record);
-    return publicReview(record);
+
+    const editable = isGroup ? findings.filter((finding) => finding.decision == null) : findings;
+    for (const finding of editable) finding.decision = body.decision;
+    return editable.length > 0;
   });
+  return review;
+}
+
+export async function approveBatchQrHandle(items, rawHandle, assertEditable) {
+  const handle = normalizeBatchQrHandle(rawHandle);
+  if (!handle) throw new Error('Nombre de Telegram inválido');
+  const approved = [];
+  const skipped = [];
+  let count = 0;
+  for (const item of items) {
+    try {
+      const { changed, review } = await editBatchQrRecord(item, () => assertEditable(item.id), (record) => {
+        const matches = record.images.flatMap((image) => image.findings.filter((finding) => pendingHandle(finding) === handle));
+        for (const finding of matches) finding.decision = 'blur';
+        return matches.length;
+      });
+      count += changed;
+      approved.push({ itemId: item.id, review: summarizeReview(review) });
+    } catch (error) {
+      skipped.push(item.id);
+      console.warn('[BATCH QR] No se pudo aprobar texto del item', item.id, error.message);
+    }
+  }
+  return { approved, skipped, count };
 }
 
 export async function excludeBatchGalleryImage(item, imagePath, assertEditable) {

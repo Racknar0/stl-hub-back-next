@@ -9,7 +9,7 @@ import { extractArchiveWithFallback, isUnsupportedArchiveMethodError } from '../
 import sharp from 'sharp';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
 import { batchAccountLimitMb, batchAccountFreeMb, isActiveBatchBackup } from '../utils/batchAccountCapacity.js';
-import { getBatchQrReview, getBatchQrReviewSummary, getBlockedBatchQrReviews, requireBatchQrReviewsForQueue, decideBatchQrFinding, queueBatchQrReview, retryBatchQrReview, rescanBatchPhotos, excludeBatchGalleryImage, normalizeBatchImagePath, getBatchGalleryExcludedPaths } from '../services/batchQrReview.service.js';
+import { getBatchQrReview, getBatchQrReviewSummary, getBlockedBatchQrReviews, requireBatchQrReviewsForQueue, decideBatchQrFinding, approveBatchQrHandle, normalizeBatchQrHandle, queueBatchQrReview, retryBatchQrReview, rescanBatchPhotos, excludeBatchGalleryImage, normalizeBatchImagePath, getBatchGalleryExcludedPaths } from '../services/batchQrReview.service.js';
 
 const prisma = new PrismaClient();
 const UPLOADS_DIR = path.resolve('uploads');
@@ -1383,6 +1383,29 @@ export const decideBatchItemQr = async (req, res) => {
     return res.json({ success: true, review });
   } catch (error) {
     return res.status(400).json({ success: false, message: error.message });
+  }
+};
+
+export const approveBatchItemQrHandle = async (req, res) => {
+  const { itemIds, handle } = req.body || {};
+  const canonical = normalizeBatchQrHandle(handle);
+  if (!canonical || !Array.isArray(itemIds) || !itemIds.length ||
+      itemIds.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+    return res.status(400).json({ success: false, message: 'Modelos o nombre de Telegram inválidos' });
+  }
+
+  try {
+    const ids = [...new Set(itemIds)];
+    const items = await prisma.batchImportItem.findMany({
+      where: { id: { in: ids }, status: { in: PHOTO_EDITABLE_STATUSES } },
+      select: { id: true, images: true },
+    });
+    const result = await approveBatchQrHandle(items, canonical, assertBatchPhotoEditable);
+    const editableIds = new Set(items.map((item) => item.id));
+    const skipped = [...result.skipped, ...ids.filter((id) => !editableIds.has(id))];
+    return res.json({ success: true, ...result, skipped });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
   }
 };
 

@@ -10,6 +10,7 @@ import {
   excludeBatchItemGalleryImage,
   retryBatchItemQr,
   rescanBatchItemPhotos,
+  approveBatchItemQrHandle,
   retryBatchAiFailedItems, 
   updateBatchItem, 
   updateBatchItemsBulk, 
@@ -39,6 +40,7 @@ router.get('/precalculate-similars/status', requireAuth, requireAdmin, getPrecal
 router.get('/', requireAuth, requireAdmin, getBatchQueue);
 router.post('/items-bulk', requireAuth, requireAdmin, updateBatchItemsBulk);
 router.post('/photos/rescan', requireAuth, requireAdmin, rescanBatchItemPhotos);
+router.post('/photos/approve-handle', requireAuth, requireAdmin, approveBatchItemQrHandle);
 router.get('/items/:id/qr', requireAuth, requireAdmin, getBatchItemQr);
 router.post('/items/:id/qr', requireAuth, requireAdmin, decideBatchItemQr);
 router.post('/items/:id/gallery-exclusions', requireAuth, requireAdmin, excludeBatchItemGalleryImage);

@@ -66,7 +66,8 @@ function intersects(a, b) {
 
 export async function blurBatchQrImage(input, { width, height, findings }) {
   const approved = findings.filter(finding => finding.decision === 'blur')
-  const regions = approved.map(({ box }) => {
+  const uniqueBoxes = new Map(approved.map(({ box }) => [[box.left, box.top, box.width, box.height].join(','), box]))
+  const regions = [...uniqueBoxes.values()].map((box) => {
     const pad = Math.max(8, Math.ceil(Math.max(box.width, box.height) * 0.18))
     return boundedBox([
       { x: box.left - pad, y: box.top - pad },
