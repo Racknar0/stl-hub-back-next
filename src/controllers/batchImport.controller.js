@@ -9,7 +9,7 @@ import { extractArchiveWithFallback, isUnsupportedArchiveMethodError } from '../
 import sharp from 'sharp';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
 import { batchAccountLimitMb, batchAccountFreeMb, isActiveBatchBackup } from '../utils/batchAccountCapacity.js';
-import { getBatchQrReview, getBatchQrReviewSummary, requireBatchQrReviewForQueue, decideBatchQrFinding, queueBatchQrReview, retryBatchQrReview, rescanBatchPhotos, excludeBatchGalleryImage, normalizeBatchImagePath, getBatchGalleryExcludedPaths } from '../services/batchQrReview.service.js';
+import { getBatchQrReview, getBatchQrReviewSummary, getBlockedBatchQrReviews, requireBatchQrReviewsForQueue, decideBatchQrFinding, queueBatchQrReview, retryBatchQrReview, rescanBatchPhotos, excludeBatchGalleryImage, normalizeBatchImagePath, getBatchGalleryExcludedPaths } from '../services/batchQrReview.service.js';
 
 const prisma = new PrismaClient();
 const UPLOADS_DIR = path.resolve('uploads');
@@ -1621,75 +1621,85 @@ export const updateBatchItem = async (req, res) => {
   }
 };
 
+let batchQueueMutation = Promise.resolve();
+let batchStopVersion = 0;
+
+function withBatchQueueMutation(mutate) {
+  const result = batchQueueMutation.then(mutate);
+  batchQueueMutation = result.catch(() => {});
+  return result;
+}
+
 // POST /api/batch-imports/confirm  — Confirmar items para Worker
-export const confirmBatchItems = async (req, res) => {
-  try {
-    const { itemIds } = req.body;
-    if (!Array.isArray(itemIds) || !itemIds.length) {
-      return res.status(400).json({ success: false, message: 'itemIds requerido' });
+export const confirmBatchItems = (req, res) => {
+  const stopVersion = batchStopVersion;
+  const assertStillConfirming = () => {
+    if (stopVersion !== batchStopVersion || res.destroyed) {
+      throw Object.assign(new Error('La confirmación del lote fue cancelada.'), { code: 'BATCH_CONFIRM_CANCELLED' });
     }
+  };
+  return withBatchQueueMutation(async () => {
+    try {
+      assertStillConfirming();
+      const { itemIds } = req.body || {};
+      const normalizedIds = Array.isArray(itemIds)
+        ? [...new Set(itemIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))]
+        : [];
+      if (!normalizedIds.length) {
+        return res.status(400).json({ success: false, message: 'itemIds inválido' });
+      }
 
-    const normalizedIds = itemIds.map(Number).filter((n) => Number.isFinite(n) && n > 0);
-    if (!normalizedIds.length) {
-      return res.status(400).json({ success: false, message: 'itemIds inválido' });
-    }
+      const items = await prisma.batchImportItem.findMany({
+        where: { id: { in: normalizedIds }, status: { in: PHOTO_EDITABLE_STATUSES } },
+        orderBy: { createdAt: 'asc' },
+      });
+      const candidates = items.filter((item) => item.targetAccount);
+      const blocked = await getBlockedBatchQrReviews(candidates);
+      if (blocked.length) {
+        return res.json({ success: true, confirmed: 0, confirmedIds: [], renamed: [], rejectedOverLimit: [], rejectedQrReview: blocked });
+      }
 
-    const items = await prisma.batchImportItem.findMany({
-      where: { id: { in: normalizedIds } },
-      orderBy: { createdAt: 'asc' },
-    });
+      const targetAccountIds = [...new Set(candidates.map((item) => Number(item.targetAccount)))];
+      const accountRows = targetAccountIds.length
+        ? await prisma.megaAccount.findMany({
+            where: { id: { in: targetAccountIds } },
+            select: {
+              id: true, alias: true, storageUsedMB: true, storageTotalMB: true,
+              backups: { select: { backupAccount: { select: { id: true, alias: true, status: true, storageUsedMB: true, storageTotalMB: true } } } },
+            },
+          })
+        : [];
+      const accountById = new Map(accountRows.map((a) => [Number(a.id), a]));
+      const plannedExtraByAccount = new Map();
+      const involvedAccounts = (acc) => [acc, ...(acc.backups || []).map((b) => b.backupAccount).filter(isActiveBatchBackup)];
+      const alreadyQueued = targetAccountIds.length
+        ? await prisma.batchImportItem.groupBy({
+            by: ['targetAccount'],
+            where: { status: { in: ['QUEUED', 'PROCESSING'] }, targetAccount: { in: targetAccountIds } },
+            _sum: { pesoMB: true },
+          })
+        : [];
+      for (const row of alreadyQueued) {
+        const acc = accountById.get(Number(row.targetAccount));
+        const mb = Number(row._sum?.pesoMB || 0);
+        if (!acc || !(mb > 0)) continue;
+        for (const a of involvedAccounts(acc)) {
+          plannedExtraByAccount.set(Number(a.id), Number(plannedExtraByAccount.get(Number(a.id)) || 0) + mb);
+        }
+      }
 
-    const targetAccountIds = Array.from(new Set(
-      items.map((it) => Number(it.targetAccount || 0)).filter((n) => Number.isFinite(n) && n > 0)
-    ));
-    const accountRows = targetAccountIds.length
-      ? await prisma.megaAccount.findMany({
-          where: { id: { in: targetAccountIds } },
-          select: {
-            id: true, alias: true, storageUsedMB: true, storageTotalMB: true,
-            backups: { select: { backupAccount: { select: { id: true, alias: true, status: true, storageUsedMB: true, storageTotalMB: true } } } },
-          },
-        })
-      : [];
-    const accountById = new Map(accountRows.map((a) => [Number(a.id), a]));
-    // Lo ya encolado/subiendo cuenta como espacio comprometido (en la main y en sus backups activos)
-    const plannedExtraByAccount = new Map();
-    const involvedAccounts = (acc) => [acc, ...(acc.backups || []).map((b) => b.backupAccount).filter(isActiveBatchBackup)];
-    const alreadyQueued = targetAccountIds.length
-      ? await prisma.batchImportItem.groupBy({
-          by: ['targetAccount'],
-          where: { status: { in: ['QUEUED', 'PROCESSING'] }, targetAccount: { in: targetAccountIds }, id: { notIn: normalizedIds } },
-          _sum: { pesoMB: true },
-        })
-      : [];
-    for (const row of alreadyQueued) {
-      const acc = accountById.get(Number(row.targetAccount));
-      const mb = Number(row._sum?.pesoMB || 0);
-      if (!acc || !(mb > 0)) continue;
-      for (const a of involvedAccounts(acc)) plannedExtraByAccount.set(Number(a.id), Number(plannedExtraByAccount.get(Number(a.id)) || 0) + mb);
-    }
-
-    const reservedKeys = await buildReservedBatchTitleSet(normalizedIds);
-
-    let confirmed = 0;
-    const rejectedQrReview = [];
-    const confirmedIds = [];
-    const renamed = [];
-    const rejectedOverLimit = [];
-    for (const item of items) {
-      if (!item.targetAccount) continue;
-      if (!['DRAFT', 'FAILED', 'PENDING'].includes(item.status)) continue;
-
-      const qrReview = await requireBatchQrReviewForQueue(item, async () => {
-        const accountId = Number(item.targetAccount || 0);
+      const reservedKeys = candidates.length ? await buildReservedBatchTitleSet(candidates.map(({ id }) => id)) : new Set();
+      const plan = [];
+      const rejectedOverLimit = [];
+      for (const item of candidates) {
+        assertStillConfirming();
+        const accountId = Number(item.targetAccount);
         const acc = accountById.get(accountId);
-        if (!acc) return null;
+        if (!acc) continue;
 
         const incomingMb = Number(item.pesoMB || 0);
         const involved = involvedAccounts(acc);
-        // Debe caber en la main y en cada backup activo sin pasar del 95 % de su tamaño real
         const blocker = involved.find((a) => incomingMb > batchAccountFreeMb(a, plannedExtraByAccount.get(Number(a.id)) || 0));
-
         if (blocker) {
           const usedMb = Number(blocker.storageUsedMB || 0);
           const plannedMb = Number(plannedExtraByAccount.get(Number(blocker.id)) || 0);
@@ -1703,17 +1713,27 @@ export const confirmBatchItems = async (req, res) => {
             projectedMb: usedMb + plannedMb + incomingMb,
             limitMb: batchAccountLimitMb(blocker.storageTotalMB),
           });
-          return null;
+          continue;
         }
-        const desired = item.title || item.titleEn || item.folderName || `Asset ${item.id}`;
-        const uniqueTitle = await ensureUniqueBatchTitle(desired, reservedKeys);
 
-        const result = await prisma.batchImportItem.updateMany({
+        const desired = String(item.title || item.titleEn || item.folderName || `Asset ${item.id}`).trim();
+        const uniqueTitle = await ensureUniqueBatchTitle(desired, reservedKeys);
+        plan.push({ item, desired, uniqueTitle });
+        for (const a of involved) {
+          plannedExtraByAccount.set(Number(a.id), Number(plannedExtraByAccount.get(Number(a.id)) || 0) + incomingMb);
+        }
+      }
+
+      const rejectedQrReview = await requireBatchQrReviewsForQueue(plan.map(({ item }) => item), async () => {
+        assertStillConfirming();
+        if (!plan.length) return;
+
+        await prisma.$transaction(plan.map(({ item, uniqueTitle }) => prisma.batchImportItem.update({
           where: {
             id: item.id,
-            status: { in: ['DRAFT', 'FAILED', 'PENDING'] },
+            status: { in: PHOTO_EDITABLE_STATUSES },
             targetAccount: item.targetAccount,
-            images: { equals: item.images == null ? Prisma.AnyNull : item.images },
+            updatedAt: item.updatedAt,
           },
           data: {
             title: uniqueTitle,
@@ -1722,125 +1742,124 @@ export const confirmBatchItems = async (req, res) => {
             mainStatus: 'PENDING',
             backupStatus: 'PENDING',
             mainProgress: 0,
-          }
-        });
-        return { result, incomingMb, involved, uniqueTitle };
+          },
+          select: { id: true },
+        })));
       });
-      if (qrReview.status !== 'ready') {
-        rejectedQrReview.push({ itemId: item.id, status: qrReview.status, pending: qrReview.pending });
-        continue;
+      const queued = rejectedQrReview.length ? [] : plan;
+      const confirmed = queued.length;
+      const confirmedIds = queued.map(({ item }) => item.id);
+      const renamed = queued
+        .filter(({ desired, uniqueTitle }) => uniqueTitle !== desired)
+        .map(({ item, desired, uniqueTitle }) => ({ id: item.id, from: desired, to: uniqueTitle }));
+      const message = rejectedOverLimit.length
+        ? `Confirmados ${confirmed}. Rechazados por falta de espacio (tope 95 % en main o backup): ${rejectedOverLimit.length}`
+        : undefined;
+
+      return res.json({ success: true, confirmed, confirmedIds, renamed, rejectedOverLimit, rejectedQrReview, message });
+    } catch (error) {
+      if (error.code === 'BATCH_CONFIRM_CANCELLED') {
+        return res.status(409).json({ success: false, message: error.message });
       }
-      if (!qrReview.queueUpdate) continue;
-      const { result, incomingMb, involved, uniqueTitle } = qrReview.queueUpdate;
-      if (!result.count) {
-        rejectedQrReview.push({ itemId: item.id, status: 'pending', pending: 0 });
-        continue;
+      if (error.code === 'P2025') {
+        return res.status(409).json({ success: false, message: 'El lote cambió durante la confirmación. Revisa el estado actualizado e inténtalo de nuevo.' });
       }
-      for (const a of involved) plannedExtraByAccount.set(Number(a.id), Number(plannedExtraByAccount.get(Number(a.id)) || 0) + incomingMb);
-      confirmed++;
-      confirmedIds.push(item.id);
-      if (uniqueTitle !== String(desired || '').trim()) {
-        renamed.push({ id: item.id, from: String(desired || '').trim(), to: uniqueTitle });
-      }
+      console.error('[BATCH CONFIRM] Error al confirmar el lote:', error);
+      return res.status(500).json({ success: false, message: 'No se pudo confirmar el lote.', error: error.message });
     }
-
-    const message = rejectedOverLimit.length
-      ? `Confirmados ${confirmed}. Rechazados por falta de espacio (tope 95 % en main o backup): ${rejectedOverLimit.length}`
-      : undefined;
-
-    return res.json({ success: true, confirmed, confirmedIds, renamed, rejectedOverLimit, rejectedQrReview, message });
-  } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
-  }
+  });
 };
 
 // POST /api/batch-imports/stop-and-draft
 // - Intenta detener uploads activos
 // - Devuelve toda la cola no-DRAFT a DRAFT
 // - Si MAIN ya fue subido, marca backup en ERROR para identificar/reintentar
-export const stopAndResetBatchToDraft = async (_req, res) => {
-  try {
-    const items = await prisma.batchImportItem.findMany({
-      where: {
-        status: { not: 'DRAFT' },
-      },
-      select: {
-        id: true,
-        status: true,
-        mainStatus: true,
-        backupStatus: true,
-        createdAssetId: true,
-      },
-      orderBy: { createdAt: 'asc' },
-    });
-
-    if (!items.length) {
-      return res.json({
-        success: true,
-        resetCount: 0,
-        stopSignals: 0,
-        mainUploadedMarked: 0,
-        message: 'No hay items para reiniciar.',
+export const stopAndResetBatchToDraft = (_req, res) => {
+  batchStopVersion += 1;
+  return withBatchQueueMutation(async () => {
+    try {
+      const items = await prisma.batchImportItem.findMany({
+        where: {
+          status: { not: 'DRAFT' },
+        },
+        select: {
+          id: true,
+          status: true,
+          mainStatus: true,
+          backupStatus: true,
+          createdAssetId: true,
+        },
+        orderBy: { createdAt: 'asc' },
       });
-    }
 
-    let resetCount = 0;
-    let stopSignals = 0;
-    let mainUploadedMarked = 0;
-
-    for (const item of items) {
-      const status = String(item?.status || '').toUpperCase();
-      const mainStatus = String(item?.mainStatus || '').toUpperCase();
-      const backupStatus = String(item?.backupStatus || '').toUpperCase();
-      const hasCreatedAsset = Number(item?.createdAssetId || 0) > 0;
-
-      const isInFlight =
-        status === 'PROCESSING' ||
-        mainStatus === 'UPLOADING' ||
-        backupStatus === 'UPLOADING';
-
-      if (isInFlight) {
-        const stopResult = requestBatchStop(item.id, 'stop-and-draft');
-        if (stopResult?.ok) stopSignals += 1;
+      if (!items.length) {
+        return res.json({
+          success: true,
+          resetCount: 0,
+          stopSignals: 0,
+          mainUploadedMarked: 0,
+          message: 'No hay items para reiniciar.',
+        });
       }
 
-      const mainAlreadyUploaded = hasCreatedAsset || mainStatus === 'OK' || status === 'COMPLETED';
+      let resetCount = 0;
+      let stopSignals = 0;
+      let mainUploadedMarked = 0;
 
-      const nextData = mainAlreadyUploaded
-        ? {
-            status: 'DRAFT',
-            mainStatus: 'OK',
-            backupStatus: 'ERROR',
-            error: 'Main ya subido. Backup marcado en error para identificar y reintentar.',
-          }
-        : {
-            status: 'DRAFT',
-            mainStatus: 'PENDING',
-            backupStatus: 'PENDING',
-            mainProgress: 0,
-            createdAssetId: null,
-            error: null,
-          };
+      for (const item of items) {
+        const status = String(item?.status || '').toUpperCase();
+        const mainStatus = String(item?.mainStatus || '').toUpperCase();
+        const backupStatus = String(item?.backupStatus || '').toUpperCase();
+        const hasCreatedAsset = Number(item?.createdAssetId || 0) > 0;
 
-      await prisma.batchImportItem.update({
-        where: { id: item.id },
-        data: nextData,
+        const isInFlight =
+          status === 'PROCESSING' ||
+          mainStatus === 'UPLOADING' ||
+          backupStatus === 'UPLOADING';
+
+        if (isInFlight) {
+          const stopResult = requestBatchStop(item.id, 'stop-and-draft');
+          if (stopResult?.ok) stopSignals += 1;
+        }
+
+        const mainAlreadyUploaded = hasCreatedAsset || mainStatus === 'OK' || status === 'COMPLETED';
+
+        const nextData = mainAlreadyUploaded
+          ? {
+              status: 'DRAFT',
+              mainStatus: 'OK',
+              backupStatus: 'ERROR',
+              error: 'Main ya subido. Backup marcado en error para identificar y reintentar.',
+            }
+          : {
+              status: 'DRAFT',
+              mainStatus: 'PENDING',
+              backupStatus: 'PENDING',
+              mainProgress: 0,
+              createdAssetId: null,
+              error: null,
+            };
+
+        await prisma.batchImportItem.update({
+          where: { id: item.id },
+          data: nextData,
+        });
+
+        resetCount += 1;
+        if (mainAlreadyUploaded) mainUploadedMarked += 1;
+      }
+
+      return res.json({
+        success: true,
+        resetCount,
+        stopSignals,
+        mainUploadedMarked,
+        message: `Batch reiniciado: ${resetCount} item(s) en borrador.${mainUploadedMarked > 0 ? ` ${mainUploadedMarked} con main subido quedaron marcados con error en backup.` : ''}`,
       });
-
-      resetCount += 1;
-      if (mainAlreadyUploaded) mainUploadedMarked += 1;
+    } catch (error) {
+      return res.status(500).json({ success: false, error: error.message });
     }
-
-    return res.json({
-      success: true,
-      resetCount,
-      stopSignals,
-      mainUploadedMarked,
-      message: `Batch reiniciado: ${resetCount} item(s) en borrador.${mainUploadedMarked > 0 ? ` ${mainUploadedMarked} con main subido quedaron marcados con error en backup.` : ''}`,
-    });
-  } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
-  }
+  });
 };
 
 // DELETE /api/batch-imports/items/:id  — Borrar item + carpeta del disco

@@ -243,19 +243,39 @@ export async function batchQrReviewRequired(item) {
   return record?.required === true;
 }
 
-export async function requireBatchQrReviewForQueue(item, enqueue) {
-  const { id } = validateItem(item);
-  const runningStatus = jobs.get(id);
-  if (runningStatus) return publicReview(await readSidecar(id), runningStatus);
-  return serialized(id, async () => {
-    const review = await inspectSaved(item, true);
-    if (review.status !== 'ready') return review;
-    if (jobs.has(id)) return publicReview(await readSidecar(id), jobs.get(id));
-    const record = await readSidecar(id);
-    if (!record) return { status: 'pending', pending: 0, corrected: 0, images: [] };
-    await writeSidecar(id, { ...record, required: true });
-    return enqueue ? { ...review, queueUpdate: await enqueue() } : review;
-  });
+export async function getBlockedBatchQrReviews(items, checkHash = false) {
+  const blocked = [];
+  for (const item of items) {
+    const review = await inspectSaved(item, checkHash).catch(() => ({ status: 'error', pending: 0 }));
+    if (review.status !== 'ready') blocked.push({ itemId: item.id, status: review.status, pending: review.pending });
+  }
+  return blocked;
+}
+
+export async function requireBatchQrReviewsForQueue(items, enqueue) {
+  const ordered = [...items].sort((a, b) => a.id - b.id);
+
+  async function withLocks(index) {
+    if (index < ordered.length) {
+      const { id } = ordered[index];
+      const status = jobs.get(id);
+      if (status) return [{ itemId: id, status, pending: 0 }];
+      return serialized(id, () => withLocks(index + 1));
+    }
+
+    const rejectedQrReview = await getBlockedBatchQrReviews(ordered, true);
+    if (rejectedQrReview.length) return rejectedQrReview;
+    for (const { id } of ordered) {
+      const record = await readSidecar(id);
+      if (!record) return [{ itemId: id, status: 'pending', pending: 0 }];
+      if (!record.required) await writeSidecar(id, { ...record, required: true });
+    }
+
+    await enqueue();
+    return [];
+  }
+
+  return withLocks(0);
 }
 
 export async function retryBatchQrReview(item, { force = false, assertEditable } = {}) {
