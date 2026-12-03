@@ -394,13 +394,22 @@ export async function decideBatchQrFinding(item, body, assertEditable) {
 export async function approveBatchQrHandle(items, rawHandle, assertEditable) {
   const handle = normalizeBatchQrHandle(rawHandle);
   if (!handle) throw new Error('Nombre de Telegram inválido');
+  return approveMatchingBatchQrFindings(items, assertEditable, (finding) => pendingHandle(finding) === handle);
+}
+
+export async function approveAllPendingBatchQrFindings(items, assertEditable) {
+  return approveMatchingBatchQrFindings(items, assertEditable, () => true);
+}
+
+async function approveMatchingBatchQrFindings(items, assertEditable, matchesFinding) {
   const approved = [];
   const skipped = [];
   let count = 0;
   for (const item of items) {
     try {
       const { changed, review } = await editBatchQrRecord(item, () => assertEditable(item.id), (record) => {
-        const matches = record.images.flatMap((image) => image.findings.filter((finding) => pendingHandle(finding) === handle));
+        const matches = record.images.flatMap((image) =>
+          image.findings.filter((finding) => finding.decision == null && matchesFinding(finding)));
         for (const finding of matches) finding.decision = 'blur';
         return matches.length;
       });
@@ -408,7 +417,7 @@ export async function approveBatchQrHandle(items, rawHandle, assertEditable) {
       approved.push({ itemId: item.id, review: summarizeReview(review) });
     } catch (error) {
       skipped.push(item.id);
-      console.warn('[BATCH QR] No se pudo aprobar texto del item', item.id, error.message);
+      console.warn('[BATCH QR] No se pudieron aprobar hallazgos del item', item.id, error.message);
     }
   }
   return { approved, skipped, count };

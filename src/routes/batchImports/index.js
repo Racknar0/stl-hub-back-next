@@ -11,6 +11,7 @@ import {
   retryBatchItemQr,
   rescanBatchItemPhotos,
   approveBatchItemQrHandle,
+  approveBatchItemQrPending,
   retryBatchAiFailedItems, 
   updateBatchItem, 
   updateBatchItemsBulk, 
@@ -41,6 +42,7 @@ router.get('/', requireAuth, requireAdmin, getBatchQueue);
 router.post('/items-bulk', requireAuth, requireAdmin, updateBatchItemsBulk);
 router.post('/photos/rescan', requireAuth, requireAdmin, rescanBatchItemPhotos);
 router.post('/photos/approve-handle', requireAuth, requireAdmin, approveBatchItemQrHandle);
+router.post('/photos/approve-pending', requireAuth, requireAdmin, approveBatchItemQrPending);
 router.get('/items/:id/qr', requireAuth, requireAdmin, getBatchItemQr);
 router.post('/items/:id/qr', requireAuth, requireAdmin, decideBatchItemQr);
 router.post('/items/:id/gallery-exclusions', requireAuth, requireAdmin, excludeBatchItemGalleryImage);

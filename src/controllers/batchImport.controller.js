@@ -9,7 +9,7 @@ import { extractArchiveWithFallback, isUnsupportedArchiveMethodError } from '../
 import sharp from 'sharp';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
 import { batchAccountLimitMb, batchAccountFreeMb, isActiveBatchBackup } from '../utils/batchAccountCapacity.js';
-import { getBatchQrReview, getBatchQrReviewSummary, getBlockedBatchQrReviews, requireBatchQrReviewsForQueue, decideBatchQrFinding, approveBatchQrHandle, normalizeBatchQrHandle, queueBatchQrReview, retryBatchQrReview, rescanBatchPhotos, excludeBatchGalleryImage, normalizeBatchImagePath, getBatchGalleryExcludedPaths } from '../services/batchQrReview.service.js';
+import { getBatchQrReview, getBatchQrReviewSummary, getBlockedBatchQrReviews, requireBatchQrReviewsForQueue, decideBatchQrFinding, approveBatchQrHandle, approveAllPendingBatchQrFindings, normalizeBatchQrHandle, queueBatchQrReview, retryBatchQrReview, rescanBatchPhotos, excludeBatchGalleryImage, normalizeBatchImagePath, getBatchGalleryExcludedPaths } from '../services/batchQrReview.service.js';
 
 const prisma = new PrismaClient();
 const UPLOADS_DIR = path.resolve('uploads');
@@ -1386,12 +1386,22 @@ export const decideBatchItemQr = async (req, res) => {
   }
 };
 
-export const approveBatchItemQrHandle = async (req, res) => {
-  const { itemIds, handle } = req.body || {};
-  const canonical = normalizeBatchQrHandle(handle);
-  if (!canonical || !Array.isArray(itemIds) || !itemIds.length ||
+export const approveBatchItemQrHandle = (req, res) => {
+  const handle = normalizeBatchQrHandle(req.body?.handle);
+  if (!handle) {
+    return res.status(400).json({ success: false, message: 'Nombre de Telegram inválido' });
+  }
+  return approveBatchItemQrFindings(req, res, (items, assertEditable) => approveBatchQrHandle(items, handle, assertEditable));
+};
+
+export const approveBatchItemQrPending = (req, res) =>
+  approveBatchItemQrFindings(req, res, approveAllPendingBatchQrFindings);
+
+async function approveBatchItemQrFindings(req, res, approve) {
+  const { itemIds } = req.body || {};
+  if (!Array.isArray(itemIds) || !itemIds.length ||
       itemIds.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
-    return res.status(400).json({ success: false, message: 'Modelos o nombre de Telegram inválidos' });
+    return res.status(400).json({ success: false, message: 'Modelos inválidos' });
   }
 
   try {
@@ -1400,14 +1410,14 @@ export const approveBatchItemQrHandle = async (req, res) => {
       where: { id: { in: ids }, status: { in: PHOTO_EDITABLE_STATUSES } },
       select: { id: true, images: true },
     });
-    const result = await approveBatchQrHandle(items, canonical, assertBatchPhotoEditable);
+    const result = await approve(items, assertBatchPhotoEditable);
     const editableIds = new Set(items.map((item) => item.id));
     const skipped = [...result.skipped, ...ids.filter((id) => !editableIds.has(id))];
     return res.json({ success: true, ...result, skipped });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
-};
+}
 
 export const rescanBatchItemPhotos = async (req, res) => {
   try {
