@@ -94,6 +94,9 @@ export async function getSocialMetrics({ from, to, networks = null, fresh = fals
   const pageName = Object.fromEntries(pages.map(p => [p.id, p.name]));
   const igName = Object.fromEntries(igAccounts.map(a => [a.id, `@${a.username}`]));
   const ytName = Object.fromEntries(ytChannels.map(c => [c.id, c.title]));
+  const thAccounts = threadsStatus.accounts || (threadsStatus.account ? [threadsStatus.account] : []);
+  const thName = Object.fromEntries(thAccounts.map(a => [a.id, `@${a.username}`]));
+  const legacyThreads = thAccounts.find(a => a.legacyResultKey);
   const primaryYt = ytChannels[0]?.id;
 
   // 1. Entradas (una por post y red/cuenta) dentro del rango
@@ -105,16 +108,16 @@ export async function getSocialMetrics({ from, to, networks = null, fresh = fals
       if (!NETWORK_LABEL[network] || !want(network)) continue;
       const when = new Date(r.publishedAt || r.publishAt || post.publishedAt);
       if (when < start || when > end) continue;
-      let accountId = account || (network === 'facebook' ? r.pageId || process.env.META_PAGE_ID : network === 'instagram' ? r.igUserId || process.env.META_IG_USER_ID : network === 'youtube' ? primaryYt : null);
+      let accountId = account || (network === 'facebook' ? r.pageId || process.env.META_PAGE_ID : network === 'instagram' ? r.igUserId || process.env.META_IG_USER_ID : network === 'youtube' ? primaryYt : network === 'threads' ? r.accountId || legacyThreads?.id : null);
       const label = network === 'facebook' ? pageName[accountId] || accountId
         : network === 'instagram' ? igName[accountId] || (r.username ? `@${r.username}` : '')
           : network === 'youtube' ? ytName[accountId] || ''
-            : network === 'threads' ? (threadsStatus.account?.username ? `@${threadsStatus.account.username}` : '')
+            : network === 'threads' ? (r.username ? `@${r.username}` : thName[accountId] || '')
               : network === 'bluesky' ? (blueskyStatus.account?.handle ? `@${blueskyStatus.account.handle}` : '')
                 : network === 'tumblr' ? (tumblrStatus.account?.blog || r.blog || '')
                   : network === 'mastodon' ? (mastodonStatus.account?.acct ? `@${mastodonStatus.account.acct}` : '')
               : '';
-      entries.push({ postId: post.id, trend: post.trendInfo?.term || post.trendInfo?.bridge || null, title: displayTitle(post, network, account), network, key, id: r.id, url: r.url || null, publishedAt: when.toISOString(), accountId, account: label || NETWORK_LABEL[network], pageId: network === 'facebook' ? accountId : r.pageId, when });
+      entries.push({ postId: post.id, trend: post.trendInfo?.term || post.trendInfo?.bridge || null, title: (network === 'threads' && bodyLine(r.caption)) || displayTitle(post, network, account), network, key, id: r.id, url: r.url || null, publishedAt: when.toISOString(), accountId, account: label || NETWORK_LABEL[network], pageId: network === 'facebook' ? accountId : r.pageId, when });
     }
   }
 
@@ -172,7 +175,10 @@ export async function getSocialMetrics({ from, to, networks = null, fresh = fals
       else if (e.network === 'bluesky') { m = bsStats[e.id] || {}; if (m.error) throw new Error(m.error); }
       else if (e.network === 'mastodon') m = await cached(`md:${e.id}`, () => mastodon.postMetrics(e.id), fresh, ages);
       else if (e.network === 'tumblr') m = await cached(`tb:${e.id}`, () => tumblr.postMetrics(e.id), fresh, ages);
-      else if (e.network === 'threads') m = await cached(`th:${e.id}`, () => threads.postInsights(e.id), fresh, ages);
+      else if (e.network === 'threads') {
+        if (!e.accountId) throw new Error('La cuenta de Threads de esta publicación ya no está conectada');
+        m = await cached(`th:${e.accountId}:${e.id}`, () => threads.postInsights(e.id, e.accountId), fresh, ages);
+      }
       else if (e.network === 'pinterest') {
         const p = await cached(`pin:${e.id}:${todayStr}`, () => pinterestService.getPinAnalytics(e.id, ymd(e.when), todayStr), fresh, ages);
         m = { views: p.VIDEO_MRC_VIEW ?? p.IMPRESSION ?? 0, saves: p.SAVE ?? 0, clicks: (p.OUTBOUND_CLICK ?? 0) + (p.PIN_CLICK ?? 0), avgWatchSec: p.VIDEO_AVG_WATCH_TIME ? Math.round(p.VIDEO_AVG_WATCH_TIME / 100) / 10 : null };

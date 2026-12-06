@@ -8,6 +8,7 @@ import reels, { PLATFORMS, assetLink, dayKey, defaultPlatforms } from '../../ser
 import youtube from '../../services/youtube.service.js';
 import tiktok, { PRIVACY_LEVELS } from '../../services/tiktok.service.js';
 import threads from '../../services/threads.service.js';
+import { withAccountGroup } from '../../utils/reelAccountGroups.js';
 import bluesky from '../../services/bluesky.service.js';
 import tumblr from '../../services/tumblr.service.js';
 import mastodon from '../../services/mastodon.service.js';
@@ -252,12 +253,12 @@ router.get('/connection-status', requireAuth, requireAdmin, async (req, res) => 
   ]);
   res.json({
     // Cuentas vinculadas a las Páginas asignadas (la principal primero)
-    instagram: { configured: meta, accounts: meta ? await listInstagramAccounts().catch(() => []) : [] },
+    instagram: { configured: meta, accounts: meta ? (await listInstagramAccounts().catch(() => [])).map(withAccountGroup) : [] },
     // Páginas asignadas al usuario del sistema (la principal primero)
-    facebook: { configured: meta, pages: meta ? await listFacebookPages({ fresh: req.query.fresh === '1' }).catch(() => []) : [] },
+    facebook: { configured: meta, pages: meta ? (await listFacebookPages({ fresh: req.query.fresh === '1' }).catch(() => [])).map(withAccountGroup) : [] },
     youtube: { ...yt, appConfigured: youtube.youtubeConfigured() },
     tiktok: { ...tt, appConfigured: tiktok.tiktokConfigured() },
-    threads: { ...th, appConfigured: threads.threadsConfigured() },
+    threads: { ...th, accounts: (th.accounts || []).map(withAccountGroup), appConfigured: threads.threadsConfigured() },
     bluesky: bs,
     tumblr: tb,
     mastodon: md,
@@ -349,9 +350,9 @@ router.get('/threads/callback', async (req, res) => {
   }
 });
 
-// 6k. Threads: desconectar la cuenta
+// 6k. Threads: desconectar únicamente la cuenta indicada.
 router.post('/threads/disconnect', requireAuth, requireAdmin, async (req, res) => {
-  try { await threads.disconnect(); res.json({ success: true }); } catch (error) { sendError(res, error); }
+  try { await threads.disconnect(req.body?.accountId); res.json({ success: true }); } catch (error) { sendError(res, error); }
 });
 
 // 6l. Bluesky: conectar con usuario + contraseña de aplicación (se valida iniciando sesión)

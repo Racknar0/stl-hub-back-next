@@ -6,7 +6,8 @@ import { metaConfigured, listFacebookPages, listInstagramAccounts, publishInstag
 import { dispatchReelNotification } from '../utils/reelsNotifications.js';
 import { uploadShort, connectionStatus as youtubeStatus, listChannels as youtubeChannels } from './youtube.service.js';
 import { publishVideo as publishTiktokVideo, tiktokOptionsProblem } from './tiktok.service.js';
-import { publishVideo as publishThreadsVideo, connectionStatus as threadsStatus, threadsText } from './threads.service.js';
+import { publishVideo as publishThreadsVideo, connectionStatus as threadsStatus, listAccounts as threadsAccounts, threadsText } from './threads.service.js';
+import { accountVariantIndex, buildThreadsTargets } from '../utils/reelAccountGroups.js';
 import { publishVideo as publishBlueskyVideo, connectionStatus as blueskyStatus, blueskyText } from './bluesky.service.js';
 import { publishVideo as publishTumblrVideo, connectionStatus as tumblrStatus } from './tumblr.service.js';
 import { publishVideo as publishMastodonVideo, connectionStatus as mastodonStatus, mastodonText } from './mastodon.service.js';
@@ -579,7 +580,7 @@ async function youtubeTargets(post) {
       key: primary ? 'youtube' : `youtube:${c.id}`,
       channelId: c.id,
       channelTitle: c.title,
-      channelIndex: primary ? 0 : extra,
+      channelIndex: channels.findIndex(channel => channel.id === c.id),
       title: (!primary && v.title) || post.title,
       description: (!primary && v.description) || post.youtubeDescription,
       delayMin,
@@ -606,7 +607,7 @@ async function facebookTargets(post) {
       key: primary ? 'facebook' : `facebook:${p.id}`,
       pageId: p.id,
       pageName: p.name,
-      channelIndex: primary ? 0 : extra,
+      channelIndex: accountVariantIndex(p, pages.findIndex(page => page.id === p.id)),
       caption: (!primary && variants[p.id]?.caption) || post.facebookCaption || post.caption,
       delayMin,
     };
@@ -631,7 +632,7 @@ async function instagramTargets(post) {
       key: primary ? 'instagram' : `instagram:${a.id}`,
       igUserId: a.id,
       username: a.username,
-      channelIndex: primary ? 0 : extra,
+      channelIndex: accountVariantIndex(a, accounts.findIndex(account => account.id === a.id)),
       caption: (!primary && variants[a.id]?.caption) || post.caption,
       delayMin,
     };
@@ -646,6 +647,12 @@ const inFlight = new Set();
 // Cuenta extra (Instagram, Página de Facebook o canal de YouTube): no se publica aún; el worker la publica a su hora
 const deferredResult = (target, info) => ({ ...info, deferred: true, publishAt: new Date(Date.now() + target.delayMin * 60000).toISOString() });
 
+async function threadsTargets(post, options) {
+  const accounts = await threadsAccounts();
+  const instagram = await listInstagramAccounts().catch(() => []);
+  return buildThreadsTargets(accounts, post, instagram, options);
+}
+
 /**
  * Video de una cuenta: la principal usa el original y las extra la misma variante con filtros (espejo, zoom/giro)
  * que los canales de YouTube, para que no salga idéntico en todas. Devuelve la ruta local y la URL pública.
@@ -659,7 +666,7 @@ async function accountVideo(post, target, label) {
 }
 
 async function publishToPlatform(platform, post, { now = false } = {}) {
-  const link = platformLink(post.link, platform, post.id);
+  const link = platformLink(post.link, platform.startsWith('threads:') ? 'threads' : platform, post.id);
   if (platform === 'instagram' || platform.startsWith('instagram:')) {
     const target = (await instagramTargets(post)).find(t => t.key === platform);
     if (!target) throw new Error('Esa cuenta de Instagram ya no está vinculada a una Página asignada');
@@ -706,9 +713,15 @@ async function publishToPlatform(platform, post, { now = false } = {}) {
     });
     return { ...result, ...info };
   }
-  if (platform === 'threads') {
-    const short = link ? await shortOrLong({ targetUrl: link, source: 'threads', label: `Reel ${post.id} · Threads`, refType: 'reel', refId: post.id }) : null;
-    return publishThreadsVideo({ videoUrl: publicVideoUrl(post.videoPath), text: threadsText(captionBody(post.caption), short) });
+  if (platform === 'threads' || platform.startsWith('threads:')) {
+    const target = (await threadsTargets(post)).find(t => t.key === platform);
+    if (!target?.accountId) throw new Error('Esa cuenta de Threads ya no está conectada');
+    const info = { accountId: target.accountId, username: target.username, group: target.group, variantIndex: target.channelIndex, caption: captionBody(target.caption) };
+    if (target.delayMin > 0 && !now) return deferredResult(target, info);
+    const short = link ? await shortOrLong({ targetUrl: link, source: 'threads', label: `Reel ${post.id} · Threads @${target.username}`, refType: 'reel', refId: post.id }) : null;
+    const video = await accountVideo(post, target, `Threads @${target.username}`);
+    const result = await publishThreadsVideo({ accountId: target.accountId, videoUrl: video.url, text: threadsText(captionBody(target.caption), short) });
+    return { ...result, ...info };
   }
   if (platform === 'bluesky') {
     const short = link ? await shortOrLong({ targetUrl: link, source: 'bluesky', label: `Reel ${post.id} · Bluesky`, refType: 'reel', refId: post.id }) : null;
@@ -810,11 +823,21 @@ export async function publishReel(post) {
     const fbTargets = platforms.includes('facebook') ? await facebookTargets(post) : [];
     // E Instagram: cada cuenta vinculada elegida es un destino aparte
     const igTargets = platforms.includes('instagram') ? await instagramTargets(post) : [];
+    const thTargets = platforms.includes('threads') ? await threadsTargets(post) : [];
+    if (platforms.includes('threads') && !thTargets.length) throw new Error('Threads no está conectado');
+    // Congelar las cuentas del intento: añadir otra conexión no amplía un reintento antiguo.
+    if (thTargets.length && !Array.isArray(results._threadsTargets)) {
+      results._threadsTargets = thTargets.map(({ key, accountId, username, channelIndex }) => ({ key, accountId, username, channelIndex }));
+      await prisma.reelPost.update({ where: { id: post.id }, data: { results } });
+    }
+    post = { ...post, results };
     const targets = platforms.flatMap(p => (
       p === 'youtube' ? ytTargets.map(t => t.key)
         : p === 'facebook' ? fbTargets.map(t => t.key)
-          : p === 'instagram' ? igTargets.map(t => t.key) : [p]));
+          : p === 'instagram' ? igTargets.map(t => t.key)
+            : p === 'threads' ? thTargets.map(t => t.key) : [p]));
     const nameOf = (key) => {
+      if (key === 'threads' || key.startsWith('threads:')) return `Threads (@${thTargets.find(t => t.key === key)?.username || 'cuenta'})`;
       if (key.startsWith('instagram:')) return `Instagram (@${igTargets.find(t => t.key === key)?.username || 'cuenta'})`;
       if (key.startsWith('youtube:')) return `YouTube (${ytTargets.find(t => t.key === key)?.channelTitle || 'canal'})`;
       if (key.startsWith('facebook:')) return `Facebook (${fbTargets.find(t => t.key === key)?.pageName || 'página'})`;
@@ -892,7 +915,7 @@ export async function publishReel(post) {
   }
 }
 
-// Redes de una sola cuenta que se pueden añadir a un reel ya publicado sin tocar las demás
+// Redes que se pueden añadir a un reel ya publicado sin tocar las demás.
 export const EXTRA_PLATFORMS = ['bluesky', 'threads', 'tumblr', 'mastodon'];
 
 /**
@@ -904,11 +927,36 @@ export async function publishExtraPlatform(postId, platform) {
   const post = await prisma.reelPost.findUnique({ where: { id: postId } });
   if (!post) throw Object.assign(new Error('Reel no encontrado'), { status: 404 });
   if (post.publishing || inFlight.has(post.id)) throw Object.assign(new Error('Este reel se está publicando ahora mismo'), { status: 409 });
-  if (post.results?.[platform]?.id && !post.results[platform].simulated) throw Object.assign(new Error(`Este reel ya está en ${PLATFORM_NAMES[platform]}`), { status: 400 });
+  if (platform !== 'threads' && post.results?.[platform]?.id && !post.results[platform].simulated) throw Object.assign(new Error(`Este reel ya está en ${PLATFORM_NAMES[platform]}`), { status: 400 });
   const missing = missingFields({ ...post, platforms: [platform] });
   if (missing.length) throw Object.assign(new Error(`Falta: ${missing.join(', ')}`), { status: 400 });
   inFlight.add(post.id);
   try {
+    if (platform === 'threads') {
+      const targets = await threadsTargets(post, { expand: true });
+      if (!targets.length) throw Object.assign(new Error('Threads no está conectado'), { status: 400 });
+      const results = { ...(post.results || {}) };
+      const missing = targets.filter(t => !results[t.key]?.id || results[t.key].simulated || results[t.key].failed);
+      if (!missing.length) throw Object.assign(new Error('Este reel ya está en las cuentas de Threads elegidas'), { status: 400 });
+      results._threadsTargets = targets.map(({ key, accountId, username, channelIndex }) => ({ key, accountId, username, channelIndex }));
+      const platforms = Array.isArray(post.platforms) ? post.platforms : [];
+      const data = () => ({ results, platforms: platforms.includes(platform) ? platforms : [...platforms, platform] });
+      await prisma.reelPost.update({ where: { id: post.id }, data: data() });
+      const errors = [];
+      let saved;
+      for (const target of missing) {
+        try {
+          const result = await publishToPlatform(target.key, { ...post, results }, { now: true });
+          results[target.key] = { ...result, publishedAt: new Date().toISOString(), simulated: false };
+        } catch (e) {
+          results[target.key] = { accountId: target.accountId, username: target.username, failed: true, error: e.message };
+          errors.push(`Threads @${target.username}: ${e.message}`);
+        }
+        saved = await prisma.reelPost.update({ where: { id: post.id }, data: data() });
+      }
+      if (errors.length) throw new Error(errors.join(' | '));
+      return saved;
+    }
     const result = await publishToPlatform(platform, post, { now: true });
     const fresh = await prisma.reelPost.findUnique({ where: { id: post.id } });
     const platforms = Array.isArray(fresh.platforms) ? fresh.platforms : [];
@@ -1009,11 +1057,12 @@ export async function commentScheduledFacebookReels() {
   }
 }
 
-const DEFERRED_PREFIXES = ['instagram:', 'facebook:', 'youtube:'];
+const DEFERRED_PREFIXES = ['instagram:', 'facebook:', 'youtube:', 'threads:'];
 // Plataforma y lista de cuentas elegidas del reel para cada tipo de cuenta extra
 const DEFERRED_CHOICE = { instagram: 'instagramAccounts', facebook: 'facebookPages', youtube: 'youtubeChannels' };
 
 function deferredName(key, r) {
+  if (key === 'threads' || key.startsWith('threads:')) return `Threads (@${r.username || 'cuenta'})`;
   if (key.startsWith('instagram:')) return `Instagram (@${r.username || 'cuenta'})`;
   if (key.startsWith('facebook:')) return `Facebook (${r.pageName || 'página'})`;
   return `YouTube (${r.channelTitle || 'canal'})`;
@@ -1039,7 +1088,7 @@ export async function publishDeferredTargets() {
   for (const post of posts) {
     const results = post.results && typeof post.results === 'object' ? { ...post.results } : null;
     if (!results || inFlight.has(post.id)) continue;
-    const due = Object.entries(results).filter(([key, r]) => DEFERRED_PREFIXES.some(pre => key.startsWith(pre))
+    const due = Object.entries(results).filter(([key, r]) => (key === 'threads' || DEFERRED_PREFIXES.some(pre => key.startsWith(pre)))
       && r?.deferred && new Date(r.publishAt).getTime() <= Date.now());
     if (!due.length) continue;
     inFlight.add(post.id);
