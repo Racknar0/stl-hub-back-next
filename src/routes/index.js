@@ -31,6 +31,7 @@ import heroBannersRoutes, { publicHeroBannersRouter } from './heroBanners/index.
 import adminLicensesRoutes, { publicLicensesRouter } from './licenses/index.js';
 import reviewsRoutes, { adminReviewsRouter } from './reviews/index.js';
 import supportChatRoutes, { adminSupportChatRouter } from './supportChat/index.js';
+import liveTranslateRoutes, { adminLiveTranslateRouter } from './liveTranslate/index.js';
 import { userSupportCasesRouter, adminSupportCasesRouter } from './supportCases/index.js';
 import { requireAuth, requireAdmin, requireAuthOrQueryToken } from '../middlewares/auth.js';
 import {
@@ -83,6 +84,8 @@ router.use('/reviews', reviewsRoutes);
 router.use('/admin/reviews', adminReviewsRouter);
 router.use('/support-chat', supportChatRoutes);
 router.use('/admin/support-chat', adminSupportChatRouter);
+router.use('/live-translate', liveTranslateRoutes);
+router.use('/admin/live-translate', adminLiveTranslateRouter);
 router.use('/admin/support-cases', adminSupportCasesRouter);
 router.use('/', telegramRoutes);
 
