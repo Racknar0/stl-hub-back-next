@@ -317,8 +317,8 @@ export const startDownload = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Ya hay una descarga en progreso' });
         }
 
-        // We run it asynchronously so it doesn't block the request
-        telegramDownloaderService.startDownload({
+        // Corre en segundo plano; si se corta por la conexión con Telegram, se retoma sola.
+        telegramDownloaderService.runDownload({
             channelName,
             startId: Number(startId),
             endId: Number(endId)

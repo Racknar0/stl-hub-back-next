@@ -24,10 +24,13 @@ const FAST_WORKERS = 4;
 const FAST_PART_SIZE_KB = 512;
 const PART_STATE_SAVE_EVERY_MS = 2000; // cada cuánto se guarda el avance de un archivo grande
 const MAX_AUTO_RESUMES = 5;            // tope de reanudaciones automáticas de una misma descarga
+const RETRY_DELAY_MS = 60000;          // espera antes de retomar sola una descarga cortada por la conexión
 // Cortacircuitos: gramJS a veces entra en un bucle de reconexión de miles de intentos por segundo
 // que satura la CPU y la salida estándar hasta dejar colgado todo el backend (20-nov-2026).
+// Un corte normal de Telegram con los 4 workers en paralelo ya da ~50 reconexiones en pocos segundos
+// (17-dic-2026), así que el umbral tiene que quedar muy por encima de eso.
 const RECONNECT_STORM_WINDOW_MS = 10000; // ventana en la que se cuentan las reconexiones
-const RECONNECT_STORM_MAX = 30;          // más reconexiones que esto en la ventana = tormenta
+const RECONNECT_STORM_MAX = 300;         // más reconexiones que esto en la ventana = tormenta
 const RECONNECT_LOG_EVERY_MS = 5000;     // como mucho una línea de reconexión cada 5 s en el log
 
 const RECONNECT_LOG_PREFIXES = [
@@ -129,6 +132,11 @@ class TelegramDownloaderService {
         this.progressEmitter = null; // Callback for SSE
         this.reconnectTimes = [];    // momentos de las últimas reconexiones de gramJS
         this.reconnectStorm = false; // se cortó el cliente por un bucle de reconexión
+        this.lastJobId = null;       // trabajo de la última descarga terminada (para reintentarla)
+        this.filesDoneThisRun = 0;   // archivos completados en la última ejecución de startDownload
+        this.downloadGeneration = 0; // sube con cada startDownload: un reintento pendiente se descarta si cambió
+        this.retryCancelled = false; // el usuario canceló mientras se esperaba para reintentar
+        this.retryDelayMs = RETRY_DELAY_MS;
 
         // Auth flow resolvers
         this.resolvePhoneCode = null;
@@ -841,6 +849,42 @@ class TelegramDownloaderService {
 
     cancelDownload() {
         this.shouldCancel = true;
+        this.retryCancelled = true;
+    }
+
+    // Lanza una descarga y, si se corta por un fallo (corte de conexión, bucle de reconexión...),
+    // la retoma sola con un cliente nuevo: los archivos ya bajados se saltan y los .part siguen donde iban.
+    // Se rinde tras MAX_AUTO_RESUMES fallos seguidos sin completar ningún archivo entre medias.
+    async runDownload(params, onProgress) {
+        let jobId = params.jobId ?? null;
+        let failsInARow = 0;
+        this.retryCancelled = false;
+        while (true) {
+            const outcome = await this.startDownload({ ...params, jobId }, onProgress);
+            jobId = this.lastJobId;
+            if (outcome !== 'failed' || !jobId) return outcome;
+
+            failsInARow = this.filesDoneThisRun > 0 ? 1 : failsInARow + 1;
+            if (failsInARow > MAX_AUTO_RESUMES) {
+                this.emitProgress({ type: 'error', message: `La descarga falló ${MAX_AUTO_RESUMES + 1} veces seguidas sin avanzar; no se reintenta más.` });
+                return outcome;
+            }
+
+            const generation = this.downloadGeneration;
+            this.emitProgress({ type: 'info', message: `Reintentando la descarga en ${Math.round(this.retryDelayMs / 1000)} s (intento ${failsInARow}/${MAX_AUTO_RESUMES})...` });
+            const deadline = Date.now() + this.retryDelayMs;
+            while (Date.now() < deadline) {
+                if (this.retryCancelled || this.downloadGeneration !== generation) return outcome;
+                await new Promise((r) => setTimeout(r, Math.min(1000, Math.max(1, deadline - Date.now()))));
+            }
+            if (this.retryCancelled || this.downloadGeneration !== generation || this.isDownloading) return outcome;
+
+            // Si entretanto se lanzó otra descarga, este trabajo ya no está FAILED y no se toca.
+            const job = await prisma.telegramDownloadJob.findUnique({ where: { id: jobId } }).catch(() => null);
+            if (!job || job.status !== 'FAILED') return outcome;
+            await prisma.telegramDownloadJob.update({ where: { id: jobId }, data: { status: 'RUNNING', finishedAt: null, lastError: null } });
+            console.log(`[Telegram Downloader] Reintentando descarga de ${params.channelName} (${params.startId}-${params.endId}) tras un fallo, intento ${failsInARow}`);
+        }
     }
 
     // --- Trabajos de descarga persistidos (para retomarlos tras un reinicio) ---
@@ -902,16 +946,8 @@ class TelegramDownloaderService {
         console.log(`[Telegram Downloader] Retomando descarga de ${job.channelName} (${job.startId}-${job.endId}), intento ${job.resumeCount + 1}`);
 
         const params = { channelName: job.channelName, startId: job.startId, endId: job.endId, jobId: job.id };
-        return (async () => {
-            let outcome = await this.startDownload(params, onProgress);
-            // Si Telegram no estaba alcanzable justo al arrancar, se reintenta unas veces antes de rendirse.
-            for (let attempt = 1; outcome === 'failed' && attempt <= 3; attempt++) {
-                await new Promise((r) => setTimeout(r, 30000));
-                await prisma.telegramDownloadJob.update({ where: { id: job.id }, data: { status: 'RUNNING', finishedAt: null } });
-                outcome = await this.startDownload(params, onProgress);
-            }
-            return outcome;
-        })();
+        // Si Telegram no está alcanzable justo al arrancar o se corta luego, runDownload la reintenta sola.
+        return this.runDownload(params, onProgress);
     }
 
     // Devuelve: 'completed' | 'empty' | 'cancelled' | 'interrupted' | 'failed'
@@ -923,6 +959,8 @@ class TelegramDownloaderService {
         this.shuttingDown = false;
         this.reconnectStorm = false;
         this.reconnectTimes = [];
+        this.downloadGeneration++;
+        this.filesDoneThisRun = 0;
         this.currentJobId = jobId;
         let outcome = 'completed';
         let failMessage = null;
@@ -1163,6 +1201,7 @@ class TelegramDownloaderService {
                             fs.renameSync(tempPath, fullPath);
                             completedBytes += fs.statSync(fullPath).size;
                             this.saveLastDownload(channelName, item.msg.id, finalFileName);
+                            this.filesDoneThisRun++;
                             this.emitProgress({ type: 'file_done', fileName: finalFileName });
                         }
                     }
@@ -1223,6 +1262,7 @@ class TelegramDownloaderService {
             if (outcome === 'completed' || outcome === 'empty') await this.finishJob(jid, 'COMPLETED');
             else if (outcome === 'cancelled') await this.finishJob(jid, 'CANCELLED', 'Cancelada por el usuario');
             else if (outcome === 'failed') await this.finishJob(jid, 'FAILED', failMessage);
+            this.lastJobId = jid;
             this.currentJobId = null;
             this.isDownloading = false;
         }
