@@ -140,7 +140,13 @@ function modelLink(asset, reel, language) {
 }
 
 // Obtiene los 20 modelos para la próxima recopilación (1 Hero + 19 en descanso)
-export async function getUpcomingSelection(heroId = null, language = 'es') {
+/**
+ * Elige los modelos de una recopilación: el que abre (hero) + 19 en descanso, sin repetir personaje.
+ * `excludeIds`: reels que NO pueden salir (los ya usados hoy en otros canales).
+ * `softExcludeIds`: reels que se evitan si hay suficientes (los usados en este canal en los últimos días);
+ * si no alcanzan para 19, se permiten antes que dejar el video corto.
+ */
+export async function getUpcomingSelection(heroId = null, language = 'es', { excludeIds = [], softExcludeIds = [] } = {}) {
   let hero = null;
   if (heroId) {
     hero = await prisma.reelPost.findUnique({ where: { id: Number(heroId) } });
@@ -185,55 +191,47 @@ export async function getUpcomingSelection(heroId = null, language = 'es') {
   if (hero && !hasVideoFile(hero)) hero = null;
   const heroExcludeId = hero?.id || 0;
 
-  // Pool de candidatos en descanso (menor uso en horizontal primero)
-  let candidatePool = await prisma.reelPost.findMany({
-    where: {
-      id: { not: heroExcludeId },
-      approved: true,
-      OR: [
-        { status: 'PUBLISHED' },
-        { scheduledAt: { lte: now } }
-      ]
-    },
-    orderBy: [
-      { horizontalUsesCount: 'asc' },
-      { lastUsedInHorizontal: 'asc' },
-      { id: 'desc' }
-    ],
-    take: 45
-  });
-
-  // Si hay menos de 19 publicados, completar con otros reels aprobados del catálogo
-  if (candidatePool.length < 19) {
-    const excludeIds = [heroExcludeId, ...candidatePool.map(m => m.id)];
-    const additional = await prisma.reelPost.findMany({
-      where: {
-        id: { notIn: excludeIds },
-        approved: true
-      },
-      orderBy: [
-        { horizontalUsesCount: 'asc' },
-        { lastUsedInHorizontal: 'asc' },
-        { id: 'desc' }
-      ],
-      take: 19 - candidatePool.length
+  // Pool de candidatos en descanso (menor uso en horizontal primero), sin los reels excluidos
+  const order = [{ horizontalUsesCount: 'asc' }, { lastUsedInHorizontal: 'asc' }, { id: 'desc' }];
+  const poolFor = async (blocked) => {
+    let pool = await prisma.reelPost.findMany({
+      where: { id: { notIn: [heroExcludeId, ...blocked] }, approved: true, OR: [{ status: 'PUBLISHED' }, { scheduledAt: { lte: now } }] },
+      orderBy: order,
+      take: 45,
     });
-    candidatePool = [...candidatePool, ...additional];
-  }
-  candidatePool = candidatePool.filter(hasVideoFile);
+    // Si hay menos de 19 publicados, completar con otros reels aprobados del catálogo
+    if (pool.length < 19) {
+      const additional = await prisma.reelPost.findMany({
+        where: { id: { notIn: [heroExcludeId, ...blocked, ...pool.map(m => m.id)] }, approved: true },
+        orderBy: order,
+        take: 19 - pool.length,
+      });
+      pool = [...pool, ...additional];
+    }
+    return pool.filter(hasVideoFile);
+  };
 
-  // Deduplicar por personaje (assetId o título) para que ningún personaje salga repetido
-  const seenCharacters = new Set();
-  const heroKey = hero?.assetId ? `asset_${hero.assetId}` : (hero?.assetTitle || '').toLowerCase().trim();
-  if (heroKey) seenCharacters.add(heroKey);
+  // Personajes que ya no pueden salir: el del hero y los de los reels excluidos (otro reel del mismo personaje tampoco)
+  const charKey = (m) => (m.assetId ? `asset_${m.assetId}` : (m.assetTitle || m.title || `id_${m.id}`).toLowerCase().trim());
+  const excludedReels = excludeIds.length
+    ? await prisma.reelPost.findMany({ where: { id: { in: excludeIds } }, select: { id: true, assetId: true, assetTitle: true, title: true } })
+    : [];
+  const uniqueFrom = (pool) => {
+    const seen = new Set(excludedReels.map(charKey));
+    if (hero) seen.add(charKey(hero));
+    const out = [];
+    for (const m of pool) {
+      const key = charKey(m);
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      out.push(m);
+    }
+    return out;
+  };
 
-  const uniqueCandidates = [];
-  for (const m of candidatePool) {
-    const key = m.assetId ? `asset_${m.assetId}` : (m.assetTitle || m.title || `id_${m.id}`).toLowerCase().trim();
-    if (key && seenCharacters.has(key)) continue;
-    if (key) seenCharacters.add(key);
-    uniqueCandidates.push(m);
-  }
+  // Primero sin los del mismo canal de los últimos días; si no alcanzan, se permiten (los de hoy nunca)
+  let uniqueCandidates = uniqueFrom(await poolFor([...excludeIds, ...softExcludeIds]));
+  if (uniqueCandidates.length < 19 && softExcludeIds.length) uniqueCandidates = uniqueFrom(await poolFor(excludeIds));
 
   // Semilla fija del día (año + mes + día + heroId) para consistencia absoluta en todo el día
   const daySeed = (now.getFullYear() * 10000) + ((now.getMonth() + 1) * 100) + now.getDate() + (hero?.id || 0);
@@ -486,6 +484,8 @@ export async function getHorizontalStatus() {
     nextPublish: next.label,
     dailyTime: (await autoSettings()).time,
     nextPublishNote: next.note,
+    // Los 3 turnos de hoy (uno por canal) con su estado
+    dailySlots: totalModels > 0 ? await dailyStatus().catch(() => []) : [],
     channelToday: todayChannel,
     channelConnected,
     languageToday: currentLang,
@@ -685,9 +685,9 @@ export async function renderHorizontalVideo(models) {
 }
 
 // Ejecuta la creación y registro de una recopilación
-export async function createCompilation({ heroId = null, channelName = null, title = null, description = null, tags = null, language = null, render = false }) {
+export async function createCompilation({ heroId = null, channelName = null, title = null, description = null, tags = null, language = null, render = false, excludeIds = [], softExcludeIds = [] }) {
   const currentLang = language || await getNextLanguage();
-  const selection = await getUpcomingSelection(heroId, currentLang);
+  const selection = await getUpcomingSelection(heroId, currentLang, { excludeIds, softExcludeIds });
   const channels = await getChannelSchedule();
   const targetChannel = channelName || channels.find(c => c.status === 'today')?.name || ROTATION_ORDER[0];
 
@@ -997,13 +997,46 @@ const fmtBogota = (date) => new Date(date).toLocaleString('es-CO', {
 
 let autoRunning = false;
 
-/** ¿Ya se publicó hoy (día de Colombia) algún video horizontal en YouTube, automático o a mano? */
-async function publishedToday(day) {
+// 3 videos largos al día, uno por canal, separados SLOT_GAP_MIN minutos desde la hora diaria
+const SLOT_GAP_MIN = 120;
+// Un modelo no se repite en el mismo canal durante estos días (si hay modelos suficientes)
+const CHANNEL_REST_DAYS = 3;
+const slotKey = (channel) => `HORIZONTAL_AUTO_DAY:${channel}`;
+
+/** Turnos de hoy: [{ channel, at }] — el primer canal a la hora diaria y los demás cada 2 h. */
+export function dailySlots(day, time) {
+  const base = bogotaInstant(day, time).getTime();
+  return ROTATION_ORDER.map((channel, i) => ({ channel, at: new Date(base + i * SLOT_GAP_MIN * 60000) }));
+}
+
+/** ¿Ya se publicó hoy (día de Colombia) un video horizontal en YouTube (en ese canal, o en cualquiera)? */
+async function publishedToday(day, channel = null) {
   const found = await prisma.horizontalCompilation.findFirst({
-    where: { status: 'PUBLISHED', publishedAt: { gte: bogotaInstant(day, '00:00') } },
+    where: { status: 'PUBLISHED', publishedAt: { gte: bogotaInstant(day, '00:00') }, ...(channel && { channelName: channel }) },
     select: { id: true },
   });
   return Boolean(found);
+}
+
+/** Reels usados hoy en cualquier canal, y heroes de hoy (para que cada canal abra distinto y no se repita nada). */
+async function usedToday(day) {
+  const rows = await prisma.horizontalCompilation.findMany({
+    where: { createdAt: { gte: bogotaInstant(day, '00:00') } },
+    select: { modelIds: true, heroPostId: true, fbSynced: true },
+  });
+  return {
+    modelIds: [...new Set(rows.flatMap(r => (Array.isArray(r.modelIds) ? r.modelIds : [])).map(Number).filter(Boolean))],
+    fbDone: rows.some(r => r.fbSynced),
+  };
+}
+
+/** Reels que salieron en ese canal en los últimos días (se evitan si hay suficientes). */
+async function usedInChannel(channel, days = CHANNEL_REST_DAYS) {
+  const rows = await prisma.horizontalCompilation.findMany({
+    where: { channelName: channel, createdAt: { gte: new Date(Date.now() - days * 86400000) } },
+    select: { modelIds: true },
+  });
+  return [...new Set(rows.flatMap(r => (Array.isArray(r.modelIds) ? r.modelIds : [])).map(Number).filter(Boolean))];
 }
 
 /** Cambia la hora fija diaria ("HH:MM", hora de Colombia) de la publicación automática. */
@@ -1023,47 +1056,90 @@ export async function nextAutoPublishInfo() {
   const cfg = await autoSettings();
   if (!cfg.enabled) return { label: 'Automático apagado', note: 'No se publican solos' };
   if (autoRunning) return { label: 'Publicando ahora…', note: 'Generando el video y subiéndolo a YouTube y Facebook' };
+  const slots = await dailyStatus();
+  const next = slots.find(s => s.state === 'pending');
+  const tomorrow = dailySlots(bogotaDay(Date.now() + 86400000), cfg.time)[0];
+  return {
+    label: next ? `${fmtBogota(next.at)} · ${next.channel}` : `${fmtBogota(tomorrow.at)} · ${tomorrow.channel}`,
+    note: `3 al día, uno por canal: ${slots.map(s => `${s.channel} ${s.time}`).join(' · ')}`,
+    slots,
+  };
+}
+
+/** Estado de los 3 turnos de hoy: { channel, at, time, state: 'done' | 'failed' | 'pending', url? }. */
+export async function dailyStatus() {
+  const cfg = await autoSettings();
   const today = bogotaDay();
-  const slot = bogotaInstant(today, cfg.time);
-  const doneToday = cfg.lastDay === today || await publishedToday(today);
-  const next = doneToday ? new Date(slot.getTime() + 24 * 3600 * 1000) : slot;
-  return { label: fmtBogota(next), note: 'Sale solo todos los días a esta hora' };
+  const marks = await prisma.systemSetting.findMany({ where: { key: { in: ROTATION_ORDER.map(slotKey) } } });
+  const markOf = Object.fromEntries(marks.map(m => [m.key, m.value]));
+  const todays = await prisma.horizontalCompilation.findMany({
+    where: { createdAt: { gte: bogotaInstant(today, '00:00') } },
+    orderBy: { id: 'desc' },
+    select: { channelName: true, status: true, youtubeUrl: true },
+  });
+  return dailySlots(today, cfg.time).map(({ channel, at }) => {
+    const rec = todays.find(r => r.channelName === channel);
+    const state = rec?.status === 'PUBLISHED' ? 'done' : (markOf[slotKey(channel)] === today ? (rec ? 'failed' : 'running') : 'pending');
+    return {
+      channel, at, state, url: rec?.youtubeUrl || null,
+      time: new Date(at).toLocaleTimeString('es-CO', { timeZone: 'America/Bogota', hour: '2-digit', minute: '2-digit', hour12: false }),
+    };
+  });
 }
 
 /**
- * Lo llama el worker de reels cada minuto. Una vez al día, a la hora fija, genera la recopilación (abre con el último
- * reel publicado) y la sube a YouTube y a Facebook. Si el servidor estaba caído a esa hora, lo hace al volver siempre
- * que sea el mismo día. Un solo intento por día: si falla, avisa en el panel y se puede publicar a mano.
+ * Lo llama el worker de reels cada minuto. Cada día hay 3 turnos, uno por canal (hora diaria, +2 h, +4 h). En cada turno
+ * genera una recopilación sin ningún modelo ya usado hoy en otro canal (y, si alcanzan, sin los usados en ese canal en
+ * los últimos 3 días), cada canal abre con un reel distinto, y la sube a YouTube. Solo el primer video del día sale
+ * también en Facebook (una Página al día, rotando). Un solo intento por turno: si falla, avisa y no se reintenta.
+ * Si el servidor estaba caído, los turnos atrasados de ese día salen al volver, uno tras otro.
  */
 export async function publishDueHorizontal({ notify } = {}) {
   if (autoRunning) return;
   const cfg = await autoSettings();
   if (!cfg.enabled) return;
   const today = bogotaDay();
-  if (cfg.lastDay === today || Date.now() < bogotaInstant(today, cfg.time).getTime()) return;
+  const marks = await prisma.systemSetting.findMany({ where: { key: { in: ROTATION_ORDER.map(slotKey) } } });
+  const markOf = Object.fromEntries(marks.map(m => [m.key, m.value]));
+  const slot = dailySlots(today, cfg.time).find(s => Date.now() >= s.at.getTime() && markOf[slotKey(s.channel)] !== today);
+  if (!slot) return;
+  const channel = slot.channel;
 
   autoRunning = true;
   let record = null;
   let hero = null;
   try {
-    // Se marca el día antes de empezar: si algo falla no se reintenta en bucle cada minuto
+    // Se marca el turno antes de empezar: si algo falla no se reintenta en bucle cada minuto
+    await prisma.systemSetting.upsert({
+      where: { key: slotKey(channel) },
+      create: { key: slotKey(channel), value: today, description: `Último día (Colombia) en que se intentó el video horizontal automático de ${channel}` },
+      update: { value: today },
+    });
     await prisma.systemSetting.upsert({
       where: { key: SETTINGS.LAST_AUTO_DAY },
       create: { key: SETTINGS.LAST_AUTO_DAY, value: today, description: 'Último día (Colombia) en que se intentó el video horizontal automático' },
       update: { value: today },
     });
-    // Si hoy ya se publicó uno a mano, no se duplica
-    if (await publishedToday(today)) return;
+    // Si hoy ya se publicó uno a mano en este canal, no se duplica
+    if (await publishedToday(today, channel)) return;
 
-    hero = await prisma.reelPost.findFirst({ where: { status: 'PUBLISHED', approved: true }, orderBy: { publishedAt: 'desc' } });
-    console.log(`[HORIZONTAL] ${today}: generando la recopilación automática (abre con el reel ${hero?.id ?? 'por defecto'})…`);
+    const used = await usedToday(today);
+    const recentInChannel = await usedInChannel(channel);
+    // Cada canal abre con un reel distinto: el más reciente publicado que no haya salido hoy en ningún video
+    const recent = await prisma.reelPost.findMany({
+      where: { status: 'PUBLISHED', approved: true, id: { notIn: used.modelIds.length ? used.modelIds : [0] } },
+      orderBy: { publishedAt: 'desc' },
+      take: 15,
+    });
+    hero = recent.find(hasVideoFile) || null;
+    console.log(`[HORIZONTAL] ${today} ${channel}: generando la recopilación (abre con el reel ${hero?.id ?? 'por defecto'}, evita ${used.modelIds.length} de hoy y ${recentInChannel.length} recientes del canal)…`);
     try {
-      record = await createCompilation({ heroId: hero?.id || null, render: true });
+      record = await createCompilation({ heroId: hero?.id || null, channelName: channel, render: true, excludeIds: used.modelIds, softExcludeIds: recentInChannel });
       if (!record.videoPath) throw new Error('No se generó el archivo de video de la recopilación');
       const published = await publishToYouTube(record.id);
-      console.log(`[HORIZONTAL] ${today}: publicado en ${published.channelName} → ${published.youtubeUrl}`);
+      console.log(`[HORIZONTAL] ${today} ${channel}: publicado → ${published.youtubeUrl}`);
     } catch (e) {
-      console.error(`[HORIZONTAL] ${today}: falló la publicación automática:`, e.message);
+      console.error(`[HORIZONTAL] ${today} ${channel}: falló la publicación automática:`, e.message);
       if (record) {
         await prisma.horizontalCompilation.update({ where: { id: record.id }, data: { status: 'FAILED', errorMessage: e.message } }).catch(() => {});
       }
@@ -1071,13 +1147,13 @@ export async function publishDueHorizontal({ notify } = {}) {
         await notify?.({
           post: hero,
           title: 'Video horizontal: no se pudo publicar',
-          detail: `La recopilación automática de hoy falló.\n\nError: ${e.message}\n\nPuedes publicarla a mano desde "Videos Horizontales".`,
+          detail: `La recopilación automática de hoy para ${channel} falló.\n\nError: ${e.message}\n\nNo se reintenta sola; puedes publicarla a mano desde "Videos Horizontales".`,
         }).catch(() => {});
       }
     }
-    // El mismo video sale también en la Página de Facebook en turno (aunque YouTube haya fallado)
+    // Facebook: un solo video largo al día (el primero que salga), en la Página en turno
     try {
-      if (record?.videoPath && metaConfigured()) await publishToFacebook(record.id);
+      if (record?.videoPath && metaConfigured() && !used.fbDone) await publishToFacebook(record.id);
     } catch (e) {
       console.error(`[HORIZONTAL] ${today}: falló la publicación en Facebook:`, e.message);
       if (hero) {
@@ -1096,6 +1172,7 @@ export async function publishDueHorizontal({ notify } = {}) {
 export default {
   ensureDirs,
   publishDueHorizontal,
+  dailyStatus,
   nextAutoPublishInfo,
   setAutoDailyTime,
   latestReadyCompilation,
