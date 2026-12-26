@@ -127,7 +127,7 @@ export function removeFillerPhrases(text, lang) {
   const run = (gentle) => cleanDescription(original.split('\n\n').map((p) => p.split(/(?<=[.!?])\s+(?=[\p{Lu}¿¡"«\d])/u).map((s, i, all) => {
     // «G.I. Joe» o «Dr. Fate» parten la oración donde no es: ahí solo se cambia la palabra
     const cut = ABBREVIATION.test(s) || ABBREVIATION.test(all[i - 1] || '')
-    if (gentle || cut || !L.phrase.test(s)) return rewriteSentence(s, L, gentle)
+    if (gentle || cut || !L.phrase.test(s)) return rewriteSentence(s, L, gentle || cut)
     const out = rewriteSentence(s, L, false)
     // No perder el nombre de una franquicia que solo aparece en esa oración
     const rest = `${original.replace(s, ' ')} ${out}`
