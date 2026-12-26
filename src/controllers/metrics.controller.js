@@ -6,6 +6,7 @@ import crypto from 'crypto';
 import { extractTrackingFromBody, extractVisitIdentityFromRequest, pickTrackingForDb, resolveMarketingCampaignId, toSlug } from '../utils/attribution.js';
 import { toCopAmountFromPayment } from '../utils/paymentCurrency.js';
 import { createRegistrationTimeseriesHandler } from './registrationMetrics.controller.js';
+import { isAdminUser } from '../utils/paymentAttempts.js';
 
 const prisma = new PrismaClient();
 
@@ -1369,6 +1370,8 @@ export async function recordPlanClick(req, res) {
     if (!planId) return res.status(200).json({ ok: true, ignored: true })
 
     const userId = getUserIdFromAuthHeader(req)
+    // Los clics del admin probando no cuentan como intención de compra
+    if (await isAdminUser(prisma, userId)) return res.status(200).json({ ok: true, ignored: true })
 
     await prisma.planClickEvent.create({
       data: {

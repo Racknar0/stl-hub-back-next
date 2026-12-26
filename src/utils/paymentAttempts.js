@@ -46,8 +46,21 @@ export const mapMercadoPagoStatusToAttempt = (statusRaw) => {
   return 'PENDING';
 };
 
+// roleId 2 = admin. Las pruebas del admin no cuentan como intención de compra (ensuciaban las métricas).
+export const isAdminUser = async (prisma, userId) => {
+  const id = Number(userId);
+  if (!Number.isFinite(id) || id <= 0) return false;
+  try {
+    const user = await prisma.user.findUnique({ where: { id }, select: { roleId: true } });
+    return Number(user?.roleId) === 2;
+  } catch {
+    return false;
+  }
+};
+
 export const createPaymentAttempt = async (prisma, { req, userId, provider, planId, attribution, anonId, sessionId }) => {
   try {
+    if (await isAdminUser(prisma, userId)) return null;
     const userAgent = req?.headers?.['user-agent'] || null;
     const tracking = attribution?.trackingForDb || {};
     const attempt = await prisma.paymentAttempt.create({
