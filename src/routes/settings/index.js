@@ -52,6 +52,14 @@ router.put('/:key', requireAuth, requireAdmin, async (req, res) => {
 });
 
 
+// País del visitante según Cloudflare (cabecera CF-IPCountry), para ordenar los métodos de pago
+// (MercadoPago primero en Colombia, PayPal primero en el resto). Público y sin datos personales.
+router.get('/public/geo', (req, res) => {
+  const country = String(req.headers['cf-ipcountry'] || '').trim().toUpperCase();
+  res.set('Cache-Control', 'no-store');
+  res.json({ country: /^[A-Z]{2}$/.test(country) ? country : null });
+});
+
 // Get computed plans for public display (no auth required)
 router.get('/public/plans', async (req, res) => {
   try {
