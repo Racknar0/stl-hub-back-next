@@ -1,7 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import { QdrantClient } from '@qdrant/js-client-rest';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
-import { buildNsfwWhere } from '../middlewares/nsfwFilter.js';
+import { buildFastNsfwWhere } from '../services/nsfwPublishedIndex.service.js';
 import { enrichFreebieStatus } from '../utils/freebieHelper.js';
 
 const prisma = new PrismaClient();
@@ -129,7 +129,7 @@ export const searchByImageHandler = async (req, res) => {
 
     // Enrich with full DB data
     const ids = results.map(r => Number(r.id)).filter(n => Number.isFinite(n) && n > 0);
-    const nsfwWhere = buildNsfwWhere(req);
+    const nsfwWhere = await buildFastNsfwWhere(req);
     const dbAssets = await prisma.asset.findMany({
       where: { id: { in: ids }, ...nsfwWhere },
       include: {
@@ -217,7 +217,7 @@ export const searchByLocalImageHandler = async (req, res) => {
 
     // Enrich with full DB data (same as normal search)
     const ids = results.map(r => Number(r.id)).filter(n => Number.isFinite(n) && n > 0);
-    const nsfwWhere = buildNsfwWhere(req);
+    const nsfwWhere = await buildFastNsfwWhere(req);
     const dbAssets = await prisma.asset.findMany({
       where: { id: { in: ids }, ...nsfwWhere },
       include: {

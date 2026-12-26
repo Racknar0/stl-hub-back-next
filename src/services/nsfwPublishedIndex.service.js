@@ -34,25 +34,34 @@ export const findNsfwCategoryIds = (categories) => categories
  * Qué assets publicados excluye el filtro.
  * - maxId: los assets con id mayor (publicados después) no están evaluados todavía.
  * - blockedIds: ids (<= maxId) excluidos por título, slug o por tener un tag/categoría +18.
+ * - pendingIds: ids (<= maxId) que aún no estaban publicados; si se publican antes del próximo
+ *   cálculo, los evalúa el filtro completo.
  */
 export function computeNsfwIndex({ assets, assetIdsWithNsfwLinks }) {
     let maxId = 0;
     const blocked = new Set();
+    const pending = [];
     for (const a of assets) {
+        if (a.status !== 'PUBLISHED') {
+            pending.push(a.id);
+            continue;
+        }
         if (a.id > maxId) maxId = a.id;
         if (matchesNsfwKeyword(a.title) || matchesNsfwKeyword(a.slug)) blocked.add(a.id);
     }
     for (const id of assetIdsWithNsfwLinks) {
         if (id <= maxId) blocked.add(id);
     }
-    return { maxId, blockedIds: [...blocked].sort((x, y) => x - y) };
+    const pendingIds = pending.filter((id) => id <= maxId).sort((x, y) => x - y);
+    for (const id of pendingIds) blocked.delete(id);
+    return { maxId, blockedIds: [...blocked].sort((x, y) => x - y), pendingIds };
 }
 
 async function buildIndex() {
     const [tags, categories, assets] = await Promise.all([
         prisma.tag.findMany({ select: { id: true, slug: true, name: true, nameEn: true } }),
         prisma.category.findMany({ select: { id: true, slug: true } }),
-        prisma.asset.findMany({ where: { status: 'PUBLISHED' }, select: { id: true, title: true, slug: true } }),
+        prisma.asset.findMany({ select: { id: true, title: true, slug: true, status: true } }),
     ]);
 
     const nsfwTagIds = findNsfwTagIds(tags);
@@ -62,7 +71,7 @@ async function buildIndex() {
     if (nsfwTagIds.length) linkFilters.push({ tags: { some: { id: { in: nsfwTagIds } } } });
     if (nsfwCategoryIds.length) linkFilters.push({ categories: { some: { id: { in: nsfwCategoryIds } } } });
     const linked = linkFilters.length
-        ? await prisma.asset.findMany({ where: { status: 'PUBLISHED', OR: linkFilters }, select: { id: true } })
+        ? await prisma.asset.findMany({ where: { OR: linkFilters }, select: { id: true } })
         : [];
 
     const index = computeNsfwIndex({ assets, assetIdsWithNsfwLinks: linked.map((a) => a.id) });
@@ -90,23 +99,31 @@ export async function getNsfwPublishedIndex() {
     return cached;
 }
 
-/**
- * `where` de Prisma equivalente a { status: 'PUBLISHED', ...buildNsfwWhere(req) }, pero rápido:
- * los assets ya evaluados se filtran por id y solo los publicados después del último cálculo
- * pasan por el filtro completo. Un cambio de tags o título se refleja al recalcular (≤ 10 min).
- */
-export async function buildPublishedSafeWhere(req) {
-    const nsfwWhere = buildNsfwWhere(req);
-    if (Object.keys(nsfwWhere).length === 0) return { status: 'PUBLISHED' };
+/** Condición de Prisma que aplica un índice ya calculado; `nsfwWhere` es el filtro completo. */
+export function whereFromNsfwIndex({ maxId, blockedIds, pendingIds }, nsfwWhere) {
+    const evaluated = { lte: maxId };
+    const excluded = [...blockedIds, ...pendingIds];
+    if (excluded.length) evaluated.notIn = excluded;
+    const branches = [
+        { id: evaluated },
+        { id: { gt: maxId }, ...nsfwWhere },
+    ];
+    if (pendingIds.length) branches.push({ id: { in: pendingIds }, ...nsfwWhere });
+    return { AND: [{ OR: branches }] };
+}
 
-    const index = await getNsfwPublishedIndex();
-    const evaluated = { lte: index.maxId };
-    if (index.blockedIds.length) evaluated.notIn = index.blockedIds;
-    return {
-        status: 'PUBLISHED',
-        OR: [
-            { id: evaluated },
-            { id: { gt: index.maxId }, ...nsfwWhere },
-        ],
-    };
+/**
+ * Sustituto rápido de buildNsfwWhere(req), con la misma forma ({} o { AND: [...] }): los assets
+ * ya evaluados se filtran por id y solo los publicados después del último cálculo pasan por el
+ * filtro completo. Un cambio de tags o título se refleja al recalcular (cada 10 min).
+ */
+export async function buildFastNsfwWhere(req) {
+    const nsfwWhere = buildNsfwWhere(req);
+    if (Object.keys(nsfwWhere).length === 0) return {};
+    return whereFromNsfwIndex(await getNsfwPublishedIndex(), nsfwWhere);
+}
+
+/** Assets publicados que puede ver quien hace la petición. */
+export async function buildPublishedSafeWhere(req) {
+    return { status: 'PUBLISHED', ...(await buildFastNsfwWhere(req)) };
 }

@@ -13,13 +13,13 @@ import { maybeCheckMegaOnVisit } from '../utils/megaCheckFiles/visitTriggeredMeg
 import { applyMegaProxy, listMegaProxies, getStickyProxyForAccount } from '../utils/megaProxy.js';
 import { createPartFromBase64, GoogleGenAI, PartMediaResolutionLevel } from '@google/genai';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
-import { buildPublishedSafeWhere } from '../services/nsfwPublishedIndex.service.js';
+import { buildFastNsfwWhere, buildPublishedSafeWhere } from '../services/nsfwPublishedIndex.service.js';
 import { parseSizeToMB, parseStorageFromDfText } from '../utils/megaDfParser.js';
 import { megaLoginFull, megaLogoutSafe, refreshStorageMetrics } from '../utils/megaSession.js';
 import { megaGetWithStallRetry, megaPutWithStallRetry, applyProxyByIndexOrThrow } from '../utils/megaTransfer.js';
 import { getCachedCanonicalKey } from '../utils/textUtils.js';
 import { megaMenuCache } from '../utils/memoryCache.js';
-import { buildNsfwWhere, buildNsfwCategoryWhere, isAssetNSFW as isAssetNSFWBackend } from '../middlewares/nsfwFilter.js';
+import { buildNsfwCategoryWhere, isAssetNSFW as isAssetNSFWBackend } from '../middlewares/nsfwFilter.js';
 
 const prisma = new PrismaClient();
 import { randomizeFreebies, getRandomizeFreebiesCountFromEnv } from '../utils/randomizeFreebies.js';
@@ -2202,7 +2202,7 @@ export const deleteAsset = async (req, res) => {
 export const latestAssets = async (req, res) => {
     try {
         const limit = Math.max(1, Math.min(50, Number(req.query.limit) || 20));
-        const nsfwWhere = buildNsfwWhere(req);
+        const nsfwWhere = await buildFastNsfwWhere(req);
         const items = await prisma.asset.findMany({
             where: { status: 'PUBLISHED', ...nsfwWhere },
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -2253,7 +2253,7 @@ export const latestAssets = async (req, res) => {
 export const mostDownloadedAssets = async (req, res) => {
     try {
         const limit = Math.max(1, Math.min(50, Number(req.query.limit) || 20));
-        const nsfwWhere = buildNsfwWhere(req);
+        const nsfwWhere = await buildFastNsfwWhere(req);
         const items = await prisma.asset.findMany({
             where: { status: 'PUBLISHED', ...nsfwWhere },
             orderBy: [{ downloads: 'desc' }, { id: 'desc' }],
@@ -2482,7 +2482,7 @@ export const getMegaMenuData = async (req, res) => {
             oneWeekAgo.setDate(oneWeekAgo.getDate() - 7);
 
             const nsfwCatWhere = buildNsfwCategoryWhere(req);
-            const nsfwAssetWhere = buildNsfwWhere(req);
+            const nsfwAssetWhere = await buildFastNsfwWhere(req);
             const [categories, mostDownloaded, totalAssets, sizeAgg, weeklyAssets] = await Promise.all([
                 prisma.category.findMany({
                     where: { ...nsfwCatWhere },
@@ -2654,7 +2654,7 @@ export const searchAssets = async (req, res) => {
     }
 
     // --- WHERE base ---
-    const nsfwWhere = buildNsfwWhere(req);
+    const nsfwWhere = await buildFastNsfwWhere(req);
     const where = { status: 'PUBLISHED', ...nsfwWhere };
 
     // Opcional: plan/isPremium → filtro via dailyFreebie

@@ -1,12 +1,11 @@
 import { PrismaClient } from '@prisma/client';
-import { buildNsfwWhere } from '../middlewares/nsfwFilter.js';
 import { enrichFreebieStatus, getTodayDateStr } from '../utils/freebieHelper.js';
+import { buildPublishedSafeWhere } from './nsfwPublishedIndex.service.js';
 import qdrantMultimodalService from './qdrantMultimodal.service.js';
 import { reserveSupportChatWork } from './supportChatGemini.service.js';
 
 const prisma = new PrismaClient();
 const cardCount = 3;
-const visibility = { status: 'PUBLISHED', ...buildNsfwWhere({ user: null }) };
 const select = { id: true, slug: true, title: true, titleEn: true, images: true, isPremium: true };
 
 function relationFilter(field, value) {
@@ -15,7 +14,8 @@ function relationFilter(field, value) {
   return { [field]: { some: { OR: [{ slug: { in: terms } }, { slugEn: { in: terms } }] } } };
 }
 
-function createWhere({ plan, categories, tags }) {
+async function createWhere({ plan, categories, tags }) {
+  const visibility = await buildPublishedSafeWhere({ user: null });
   const where = { ...visibility, ...relationFilter('categories', categories), ...relationFilter('tags', tags) };
   const date = getTodayDateStr();
   if (plan === 'free') where.dailyFreebies = { some: { date } };
@@ -60,7 +60,7 @@ async function keywordSearch(q, where) {
 }
 
 export async function searchSupportCatalog(search, locale) {
-  const where = createWhere(search);
+  const where = await createWhere(search);
   const key = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
   let isAi = search.isAi && Boolean(key) && reserveSupportChatWork('embedding');
   let assets;
