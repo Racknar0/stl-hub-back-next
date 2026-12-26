@@ -41,6 +41,9 @@ router.put('/:key', requireAuth, requireAdmin, async (req, res) => {
       },
     });
 
+    // Precios nuevos: la lista pública de planes se recalcula al momento (si no, tardaba hasta 10 min)
+    if (key === 'PLAN_PRICES') plansCache.invalidate('publicPlans');
+
     res.json(setting);
   } catch (error) {
     console.error('Error updating setting:', error);
