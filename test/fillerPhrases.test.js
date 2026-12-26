@@ -41,3 +41,7 @@ test('conserva la franquicia si solo se nombra ahí, y los párrafos', () => {
 test('un texto corto no se queda vacío', () => {
   assert.equal(r('Soporte ideal para coleccionistas.', 'es'), 'Soporte para coleccionistas.');
 });
+
+test('no rompe los nombres con abreviaturas', () => {
+  assert.equal(r(`${ES} Ideal para coleccionistas de G.I. Joe, figuras de acción o exhibición.`, 'es'), `${ES} Para coleccionistas de G.I. Joe, figuras de acción o exhibición.`);
+});
