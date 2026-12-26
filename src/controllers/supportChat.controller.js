@@ -1,6 +1,7 @@
 import { getConversationReply, supportChatShortcuts } from '../services/supportChatConversation.service.js';
 import {
   findSupportChatReply,
+  getSupportChatShortcutStats,
   listSupportChatConversations,
   listRecentSupportChatTurns,
   listSupportChatTurns,
@@ -58,7 +59,11 @@ export async function listConversations(req, res) {
   if (before === null) return res.status(422).json({ error: 'Invalid cursor.' });
 
   try {
-    return res.json(await listSupportChatConversations(before));
+    const includeShortcuts = req.query.all === '1';
+    const page = await listSupportChatConversations(before, { includeShortcuts });
+    // Los conteos de atajos solo en la primera página
+    if (!before) page.shortcutStats = await getSupportChatShortcutStats();
+    return res.json(page);
   } catch (error) {
     console.error('Could not list support chats:', error.code || error.name);
     return res.status(500).json({ error: 'Could not load conversations.' });
