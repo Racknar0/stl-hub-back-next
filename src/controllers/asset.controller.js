@@ -24,15 +24,16 @@ import { buildNsfwCategoryWhere, isAssetNSFW as isAssetNSFWBackend } from '../mi
 const prisma = new PrismaClient();
 import { randomizeFreebies, getRandomizeFreebiesCountFromEnv } from '../utils/randomizeFreebies.js';
 import { applyCategorySlugsOverrides } from '../utils/categoryHardOverrides.js';
+import { DESCRIPTION_PAIR_SCHEMA, DESCRIPTION_PROMPT, cleanDescription, polishDescriptionPair } from '../helpers/assetDescription.js';
 import { enrichFreebieStatus, isAssetFreeToday, getTodayDateStr } from '../utils/freebieHelper.js';
 
 
 const ASSET_META_AI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 const ASSET_DESCRIPTION_FALLBACK = 'No hay descripción de este producto.';
 const ASSET_DESCRIPTION_EN_FALLBACK = 'No description available for this product.';
-const ASSET_META_MAX_IMAGES_PER_ITEM = Math.max(1, Math.min(4, Number(process.env.ASSET_META_MAX_IMAGES_PER_ITEM) || 1));
+const ASSET_META_MAX_IMAGES_PER_ITEM = Math.max(1, Math.min(4, Number(process.env.ASSET_META_MAX_IMAGES_PER_ITEM) || 3));
 const ASSET_META_MAX_IMAGE_BYTES = Math.max(256 * 1024, (Number(process.env.ASSET_META_MAX_IMAGE_MB) || 4) * 1024 * 1024);
-const ASSET_META_MEDIA_RESOLUTION_RAW = String(process.env.ASSET_META_MEDIA_RESOLUTION || 'low').trim().toLowerCase();
+const ASSET_META_MEDIA_RESOLUTION_RAW = String(process.env.ASSET_META_MEDIA_RESOLUTION || 'medium').trim().toLowerCase();
 
 function resolveMetaMediaResolution(raw) {
     if (raw === 'high') return PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH;
@@ -196,9 +197,9 @@ function normalizeMetaText(value, maxLen = 380) {
     return `${txt.slice(0, Math.max(0, maxLen - 1)).trim()}…`;
 }
 
-/** Normalizar texto de descripción (colapsar espacios). */
+/** Normalizar texto de descripción (colapsar espacios, conservando los párrafos). */
 function normalizeDescriptionText(value) {
-    return String(value || '').replace(/\s+/g, ' ').trim();
+    return cleanDescription(value);
 }
 
 /** Extraer ruta relativa a uploads/ desde una URL absoluta o ruta con prefijo. */
@@ -356,8 +357,6 @@ function buildAssetMetaInput(asset) {
         imageHints: collectAssetImageRelativePaths(asset),
         categories,
         tags,
-        currentDescription: String(asset?.description || '').trim(),
-        currentDescriptionEn: String(asset?.descriptionEn || '').trim(),
     };
 }
 
@@ -370,6 +369,18 @@ function getGeminiClient() {
         httpOptions: {
             apiVersion: 'v1alpha',
         },
+    });
+}
+
+/** Revisar la descripción generada y corregir una vez las dudas y frases hechas que traiga. */
+async function polishGeneratedDescription(ai, pair) {
+    return polishDescriptionPair(pair, async (fixPrompt) => {
+        const response = await ai.models.generateContent({
+            model: ASSET_META_AI_MODEL,
+            contents: [fixPrompt],
+            config: { responseMimeType: 'application/json', responseJsonSchema: DESCRIPTION_PAIR_SCHEMA },
+        });
+        return parseJsonLoose(response?.text);
     });
 }
 
@@ -386,12 +397,9 @@ async function generateSeoDescriptionForAsset(assetInput, assetRaw = null) {
 
     const prompt = [
         'Eres redactor SEO para tienda de modelos STL.',
-        'Genera descripción SEO bilingüe (ES + EN) de 80 a 150 palabras por idioma para ficha de producto.',
-        'Debes analizar primero las imágenes adjuntas del asset (si existen).',
-        'Si no hay imágenes suficientes, usa título/categorías/tags como respaldo.',
-        'Reglas estrictas para cada idioma: 3 a 5 frases, sin emojis, sin markdown, texto natural y descriptivo.',
-        'La descripcion debe describir visualmente el modelo basandose en las imagenes (pose, detalles, accesorios), indicar tipo de impresion recomendada (resina/FDM), sugerir uso (exhibicion, cosplay, decoracion) y mencionar nivel de detalle. NO inventar datos que no se observen en las imagenes. Ideal para SEO y posicionamiento en Google.',
-        'Si falta contexto, escribe una descripción genérica breve y correcta.',
+        'Genera la descripción bilingüe (ES + EN) de la ficha de producto.',
+        'Analiza primero las imágenes adjuntas. Si no hay, básate solo en título, categorías y tags.',
+        DESCRIPTION_PROMPT,
         'Responde SOLO JSON con forma: {"description":{"es":"...","en":"..."}}.',
         'Contexto:',
         JSON.stringify(assetInput, null, 2),
@@ -433,10 +441,7 @@ async function generateSeoDescriptionForAsset(assetInput, assetRaw = null) {
 
         const descEs = normalizeDescriptionText(rawEs || '') || fallback.es;
         const descEn = normalizeDescriptionText(rawEn || '') || fallback.en;
-        return {
-            es: descEs,
-            en: descEn,
-        };
+        return await polishGeneratedDescription(ai, { es: descEs, en: descEn });
     } catch (err) {
         console.warn('[ASSETS][META][DESCRIPTION_AI_WARN]', err?.message || err);
         return fallback;
@@ -467,8 +472,8 @@ async function generateSeoAllForAsset(assetInput, availableCategories, assetRaw 
         'Debes generar los siguientes campos:',
         '1. title: Título optimizado en español, corto, claro, descriptivo y sin caracteres extraños (máx 100 caracteres).',
         '2. titleEn: Título optimizado en inglés, corto, claro, descriptivo (máx 100 caracteres).',
-        '3. description: Descripción SEO bilingüe en español de 80 a 150 palabras. Debe describir visualmente el modelo basándose en las imágenes, tipo de impresión (resina/FDM), sugerencias de uso y nivel de detalle.',
-        '4. descriptionEn: Descripción SEO bilingüe en inglés de 80 a 150 palabras, similar a la anterior pero en inglés.',
+        '3. description: Descripción en español, según las REGLAS DE LA DESCRIPCION de más abajo.',
+        '4. descriptionEn: La misma descripción en inglés, con las mismas reglas.',
         '5. categories: Una lista de slugs de categorías sugeridas que correspondan al producto. Debes elegir ÚNICAMENTE de la siguiente lista de categorías disponibles en nuestra tienda:',
         categoriesListStr,
         '6. tags: Una lista de exactamente 3 a 5 tags bilingües relevantes para búsqueda interna y SEO. Cada tag debe tener la forma {"es": "...", "en": "..."}. Evita tags genéricos.',
@@ -477,6 +482,7 @@ async function generateSeoAllForAsset(assetInput, availableCategories, assetRaw 
         'Regla especial de categorización: si el título o el nombre del asset contiene la palabra "maceta", "macetas", "planta", "plantas" (o derivados), o en inglés "planter", "planters", "pot", "pots", "plant", "plants", debes incluir la categoría con slug "macetas-y-jardn" obligatoriamente en tu selección de categorías sugeridas.',
         'Regla especial de categorización: si el título o el nombre del asset contiene la palabra "lithophane", "litophane", "lithopane", "litofania" (o derivados/variantes), debes incluir la categoría con slug "litofanias" obligatoriamente en tu selección de categorías sugeridas.',
         'Regla especial de categorización: si el título o el nombre del asset contiene la palabra "lampara", "lamparas", "lamp" (o derivados/variantes), debes incluir la categoría con slug "lamparas" obligatoriamente en tu selección de categorías sugeridas.',
+        DESCRIPTION_PROMPT,
         '',
         'Responde ÚNICAMENTE con un objeto JSON válido con el siguiente esquema exacto:',
         JSON.stringify({
@@ -532,11 +538,16 @@ async function generateSeoAllForAsset(assetInput, availableCategories, assetRaw 
         const parsed = parseJsonLoose(response?.text);
         if (!parsed) return fallback;
 
+        const description = await polishGeneratedDescription(ai, {
+            es: parsed.description || fallback.description,
+            en: parsed.descriptionEn || fallback.descriptionEn,
+        });
+
         return {
             title: String(parsed.title || fallback.title).trim().slice(0, 100),
             titleEn: String(parsed.titleEn || fallback.titleEn).trim().slice(0, 100),
-            description: normalizeDescriptionText(parsed.description || '') || fallback.description,
-            descriptionEn: normalizeDescriptionText(parsed.descriptionEn || '') || fallback.descriptionEn,
+            description: description.es,
+            descriptionEn: description.en,
             categories: Array.isArray(parsed.categories) ? parsed.categories.map(s => String(s).trim().toLowerCase()) : fallback.categories,
             tags: Array.isArray(parsed.tags) ? normalizeBilingualGeneratedTags(parsed.tags) : fallback.tags,
         };

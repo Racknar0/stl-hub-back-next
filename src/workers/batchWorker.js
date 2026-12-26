@@ -42,6 +42,7 @@ import { killProcessTreeBestEffort } from '../utils/megaTransfer.js'
 import { megaLoginFull, megaLogoutSafe } from '../utils/megaSession.js'
 import { ensureMegaHttps, isMegaHttpsError } from '../utils/megaHttps.js'
 import { batchAccountLimitMb, batchAccountFreeMb, isActiveBatchBackup } from '../utils/batchAccountCapacity.js'
+import { cleanDescription } from '../helpers/assetDescription.js'
 
 const prisma = new PrismaClient()
 const UPLOADS_DIR  = path.resolve('uploads')
@@ -1212,8 +1213,8 @@ async function createAssetRecord({ slug, title, titleEn, description, descriptio
   const archiveSizeB = BigInt(sizeBytes || 0)
   const rawDescriptionEs = String(description || '').trim()
   const rawDescriptionEn = String(descriptionEn || '').trim()
-  const descriptionEs = normalizeMetaText(rawDescriptionEs)
-  const descriptionEnSafe = normalizeMetaText(rawDescriptionEn)
+  const descriptionEs = cleanDescription(rawDescriptionEs)
+  const descriptionEnSafe = cleanDescription(rawDescriptionEn)
 
   const data = {
     title: fullTitle,

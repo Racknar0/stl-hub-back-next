@@ -7,12 +7,13 @@ import {
   PartMediaResolutionLevel,
 } from '@google/genai'
 import { categoryHardOverrideRules } from '../../utils/categoryHardOverrides.js'
+import { DESCRIPTION_PAIR_SCHEMA, DESCRIPTION_PROMPT, polishDescriptionPair } from '../assetDescription.js'
 
 const MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-2.5-flash'
 const UPLOADS_DIR = path.resolve('uploads')
-const MAX_IMAGES_PER_ITEM = Math.max(1, Number(process.env.BATCH_AI_MAX_IMAGES_PER_ITEM) || 1)
+const MAX_IMAGES_PER_ITEM = Math.max(1, Number(process.env.BATCH_AI_MAX_IMAGES_PER_ITEM) || 3)
 const MAX_IMAGE_BYTES = Math.max(256 * 1024, (Number(process.env.BATCH_AI_MAX_IMAGE_MB) || 4) * 1024 * 1024)
-const IMAGE_RESOLUTION_ENV = String(process.env.BATCH_AI_MEDIA_RESOLUTION || 'low').trim().toLowerCase()
+const IMAGE_RESOLUTION_ENV = String(process.env.BATCH_AI_MEDIA_RESOLUTION || 'medium').trim().toLowerCase()
 const AI_RETRY_MAX_ATTEMPTS = Math.max(0, Number(process.env.BATCH_AI_RETRY_MAX_ATTEMPTS) || 6)
 const AI_RETRY_BASE_MS = Math.max(250, Number(process.env.BATCH_AI_RETRY_BASE_MS) || 2000)
 const AI_RETRY_MAX_MS = Math.max(AI_RETRY_BASE_MS, Number(process.env.BATCH_AI_RETRY_MAX_MS) || 90_000)
@@ -733,9 +734,7 @@ async function classifySingleItem(ai, payload, item) {
     'El nombre del asset debe devolverse SIEMPRE bilingue en el objeto nombre: { es, en }.',
     'La categoria debe devolverse SIEMPRE bilingue en el objeto categoria: { es, en }.',
     'La descripcion debe devolverse SIEMPRE bilingue en el objeto descripcion: { es, en }.',
-   'Prohibido usar texto de relleno, repeticiones o descripciones filosoficas sobre la historia del personaje. NO inventes datos que no se vean en las imagenes.',
-       'IMPORTANTE DESCRIPCION: La descripcion debe tener entre 80 y 150 palabras. Debe ser informativa, natural y util para SEO.',
-    'La descripcion debe: (1) describir visualmente lo que se ve en las imagenes del modelo (pose, detalles, accesorios, base), (2) indicar para que tipo de impresion se recomienda (resina/FDM/PLA), (3) si el modelo parece tener multiples piezas o una sola, (4) sugerir un uso o contexto (exhibicion, coleccion, cosplay, regalo, decoracion), (5) mencionar nivel de detalle visible (alto/medio para resina o PLA). Todo basado SOLO en lo que se observa en las imagenes.',
+    DESCRIPTION_PROMPT,
     'Responde SOLO JSON valido, sin markdown ni texto extra, usando EXACTAMENTE esta forma:',
     JSON.stringify({
       nombre: { es: 'Samurai Anime Estilo Ronin', en: 'Ronin Style Anime Samurai' },
@@ -745,10 +744,7 @@ async function classifySingleItem(ai, payload, item) {
         { es: 'katana', en: 'katana' },
         { es: 'fantasia', en: 'fantasy' },
       ],
-      descripcion: {
-        es: 'Figura de samurai estilo anime optimizada para impresion 3D en resina o FDM. El modelo presenta un nivel de detalle alto visible en la armadura tradicional japonesa, la katana desenvainada y la pose dinamica de combate. Se observa una base decorativa incluida que facilita la exhibicion. Por el nivel de detalle fino en las piezas de la armadura y los pliegues de la ropa, se recomienda impresion en resina para obtener el mejor acabado superficial, aunque tambien es viable en PLA con boquilla de 0.3mm. El modelo aparenta ser de multiples piezas para facilitar el ensamblaje y pintado. Ideal para coleccionistas de figuras anime, exhibicion en vitrinas o como proyecto de pintura con acrilicos.',
-        en: 'Anime style samurai figure optimized for 3D printing in resin or FDM. The model features a high level of detail visible in the traditional Japanese armor, drawn katana, and dynamic combat pose. A decorative display base is included for easy showcasing. Due to the fine detail level on the armor plates and fabric folds, resin printing is recommended for the best surface finish, though PLA printing with a 0.3mm nozzle is also viable. The model appears to consist of multiple parts for easier assembly and painting. Ideal for anime figure collectors, display cases, or as an acrylic painting project.',
-      },
+      descripcion: { es: 'Dos parrafos segun las REGLAS DE LA DESCRIPCION', en: 'Two paragraphs following the same rules' },
     }, null, 2),
     'Contexto JSON del asset:',
     JSON.stringify(promptPayload, null, 2),
@@ -854,14 +850,24 @@ async function classifySingleItem(ai, payload, item) {
   }
 
     return {
-      results: normalized.map((entry) => {
+      results: await Promise.all(normalized.map(async (entry) => {
         const namePair = refineSuggestedNamePair(ensureBilingualName(entry?.nombre), item)
         let category = normalizeCategory(entry?.categoria, payload, matchers)
         const tags = normalizeTags(entry?.tags, matchers)
-        const descriptionPair = ensureBilingualDescription(
-          entry?.descripcion,
-          `Modelo STL de ${namePair.es}.`,
-          `STL model of ${namePair.en}.`,
+        const descriptionPair = await polishDescriptionPair(
+          ensureBilingualDescription(
+            entry?.descripcion,
+            `Modelo STL de ${namePair.es}.`,
+            `STL model of ${namePair.en}.`,
+          ),
+          async (fixPrompt) => {
+            const fixed = await ai.models.generateContent({
+              model: MODEL_NAME,
+              contents: [fixPrompt],
+              config: { responseMimeType: 'application/json', responseJsonSchema: DESCRIPTION_PAIR_SCHEMA },
+            })
+            return extractJsonFromText(fixed?.text)
+          },
         )
 
         const sourceNameFallback = String(item?.sourceTitle || item?.assetName || item?.sourcePathHint || '').toLowerCase()
@@ -881,7 +887,7 @@ async function classifySingleItem(ai, payload, item) {
             en: descriptionPair.en,
           },
         }
-      }),
+      })),
       retriesUsed,
       rateLimitedSeen,
     }
