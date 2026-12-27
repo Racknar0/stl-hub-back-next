@@ -1378,3 +1378,25 @@ model SupportCaseMessage {
   @@index([caseId, id])
   @@map("supportcasemessage")
 }
+
+/// Gasto del negocio que se compara con las ventas de cada mes en el panel.
+/// Un gasto fijo cuenta desde startMonth hasta endMonth; uno puntual solo en startMonth.
+/// Al cambiar el valor de un fijo se cierra la fila y se abre otra, para no alterar los meses pasados.
+model MonthlyExpense {
+  id             Int      @id @default(autoincrement())
+  name           String   @db.VarChar(80)
+  recurring      Boolean  @default(false)
+  // Lo que se escribió, en su moneda (COP o USD)
+  amountOriginal Decimal  @db.Decimal(14, 2)
+  currency       String   @default("COP") @db.VarChar(3)
+  // Valor en pesos con la tasa del día en que se guardó
+  amountCop      Int
+  // Meses en formato AAAA-MM, los dos incluidos; endMonth vacío = sigue vigente
+  startMonth     String   @db.Char(7)
+  endMonth       String?  @db.Char(7)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([startMonth])
+  @@map("monthlyexpense")
+}

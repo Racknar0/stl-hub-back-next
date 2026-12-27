@@ -12,6 +12,7 @@ import { getSalesMetrics, getTrafficSources } from '../../controllers/metrics.co
 import { requireAuth, requireAdmin } from '../../middlewares/auth.js'
 import { getFreebieRollTimeseries } from '../../controllers/freebieMetrics.controller.js'
 import { getShortLinkClicksTimeseries } from '../../controllers/shortLinkMetrics.controller.js'
+import { expenses } from '../../controllers/expenses.controller.js'
 
 const router = express.Router()
 
@@ -37,6 +38,11 @@ router.get('/top-downloads', getTopDownloads)
 router.get('/recent-downloads', getRecentDownloads)
 router.get('/taxonomy-counts', getTaxonomyCounts)
 router.get('/sales', getSalesMetrics)
+// Gastos que se comparan con las ventas de cada mes
+router.get('/expenses', expenses.list)
+router.post('/expenses', expenses.create)
+router.put('/expenses/:id', expenses.update)
+router.delete('/expenses/:id', expenses.remove)
 router.get('/site-visits', getSiteVisitsMetrics)
 router.get('/site-visits/timeseries', getSiteVisitsTimeseries)
 router.get('/site-visits/top-pages', getTopPages)
