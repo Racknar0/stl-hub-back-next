@@ -26,6 +26,10 @@ test('respeta los consejos, el título y los articulados', () => {
   assert.equal(r(pre, 'es', 'Guerrero pre-soportado'), pre);
   const flexi = `${ES} Es un modelo articulado que se imprime sin soportes.`;
   assert.equal(r(flexi, 'es'), flexi);
+  const onePiece = `${EN} This articulated dragon is printed in a single piece.`;
+  assert.equal(r(onePiece, 'en'), onePiece);
+  const puzzle = `${ES} El rompecabezas consta de varias piezas.`;
+  assert.equal(r(puzzle, 'es'), puzzle);
 });
 
 test('no quita lo que describe la figura', () => {

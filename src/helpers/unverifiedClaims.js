@@ -6,6 +6,9 @@ import { cleanDescription } from './assetDescription.js'
 
 const MIN_WORDS = 25
 
+// Posición de cada patrón en `claims` (la misma en los dos idiomas)
+const [ONE_PIECE, MANY_PARTS, SEPARATE_PARTS, NO_SUPPORTS] = [3, 4, 5, 7]
+
 const LANG = {
   es: {
     claims: [
@@ -14,7 +17,7 @@ const LANG = {
       /\bmateriales?\s+(?:duraderos?|segur[oa]s?\s+para|de\s+(?:alta|primera|gran)\s+calidad|premium|resistentes?\s+y\s+duraderos?)\b/i,
       /\b(?:con\s+)?licencia\s+oficial\b|\boficialmente\s+licenciad[oa]s?\b/i,
       // Piezas
-      /\b(?:una\s+(?:sola|[uú]nica)\s+pieza|(?:como|en)\s+(?:una\s+)?pieza\s+[uú]nica|un\s+solo\s+(?:cuerpo|bloque))\b/i,
+      /\b(?:una\s+(?:sola|[uú]nica)\s+(?:pieza|parte)|(?:(?:como|en)\s+(?:una\s+)?|(?:modelo|diseño|archivo|figura)\s+de\s+)pieza\s+[uú]nica|un\s+solo\s+(?:cuerpo|bloque))\b/i,
       /\b(?:m[uú]ltiples|varias|diversas)\s+(?:piezas|partes)\b(?!\s+(?:articulad|m[oó]vil|del\s+cuerpo))/i,
       /\b(?:piezas|partes)\s+(?:separadas|individuales|independientes)\b/i,
       // Soportes incluidos
@@ -115,9 +118,13 @@ function cleanSentence(sentence, index, claims, L) {
 export function removeUnverifiedClaims(text, lang, title = '') {
   const L = LANG[lang]
   const original = cleanDescription(text)
-  const noSupport = L.claims.length - 1
+  const context = `${title} ${original}`
+  const articulated = L.articulated.test(context)
+  const puzzle = /rompecabezas|puzzle|kit\s?card/i.test(context)
   const claims = L.claims.filter((r, i) => !r.test(title)
-    && !(i === noSupport && (L.articulated.test(original) || L.articulated.test(title))))
+    // Un articulado se imprime montado y sin soportes; un rompecabezas tiene varias piezas: ahí el dato es cierto
+    && !(articulated && (i === ONE_PIECE || i === NO_SUPPORTS))
+    && !(puzzle && (i === MANY_PARTS || i === SEPARATE_PARTS)))
   let unresolved = 0
   let index = 0
   const out = cleanDescription(original.split('\n\n').map((p) => p.split(/(?<=[.!?])\s+(?=[\p{Lu}¿¡"«\d])/u).map((s) => {
