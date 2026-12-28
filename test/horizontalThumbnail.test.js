@@ -84,4 +84,17 @@ test('miniaturas: genera las seis composiciones con FFmpeg, conserva los tres co
     assert.ok(counts.every(n => n > 800), 'Falta una foto completa en ' + design.layout);
   }
   assert.equal(layouts.size, 6);
+  const failed = await renderThumbnail(models, {...opts,hybrid:true,getScene:async()=>{throw new Error('private');}});
+  assert.equal(failed.mode,'local');
+  assert.equal(failed.reason,'COMPOSITION');
+  const data = await fs.readFile(opts.outputPath);
+  for (const [channel,seed] of variants) {
+    const design = await renderThumbnail(models, {...opts,channel,seed,hybrid:true,getScene:async (theme,options)=>{
+      assert.equal(options.prepare,false);
+      return {data,cached:true,cost:0};
+    }});
+    assert.equal(design.mode,'hybrid');
+    const meta=await sharp(opts.outputPath).metadata();
+    assert.deepEqual([meta.width,meta.height,meta.format],[1280,720,'jpeg']);
+  }
 });

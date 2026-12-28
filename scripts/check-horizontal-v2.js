@@ -5,7 +5,8 @@ import { rehearse, prisma } from '../src/services/horizontalShowcase.service.js'
 
 try {
   const render=process.argv.includes('--render');
-  const check=await rehearse({render});
+  // --covers permite una llamada de pago por canal solo cuando falta su fondo privado.
+  const check=await rehearse({render,covers:process.argv.includes('--covers')});
   console.log(JSON.stringify(check));
   const ids=check.plans.flatMap(plan=>plan.assets);
   assert.equal(ids.length,new Set(ids).size,'Figuras repetidas');

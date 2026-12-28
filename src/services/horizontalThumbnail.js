@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
+import { sceneFor } from './horizontalScenes.js';
 
 const run = promisify(execFile);
 const width = 1280;
@@ -139,9 +140,9 @@ async function portrait(model, [left, top, w, h], theme, primary) {
   return { input, left, top };
 }
 
-async function heading({ style, key, ink, base }, language, seed, [x, y, w, h]) {
+async function heading({ style, key, ink, base }, language, seed, [x, y, w, h], custom) {
   const [font, spacing, angle] = faces[key.typography];
-  const phrase = style[language][(seed + Math.floor(seed / 5)) % 5];
+  const phrase = custom || style[language][(seed + Math.floor(seed / 5)) % 5];
   const text = `<span letter_spacing="${spacing}">${phrase.replaceAll('&','&amp;')}</span>`;
   const glyphs = await sharp({ text: { text, font:font + ' 155', rgba:true } })
     .resize(w, h, { fit:'fill' }).png().toBuffer();
@@ -161,7 +162,57 @@ async function heading({ style, key, ink, base }, language, seed, [x, y, w, h]) 
   return { input:data, left:x + Math.floor((w - info.width) / 2), top:y + Math.floor((h - info.height) / 2) };
 }
 
-export async function renderThumbnail(models, { channel, language, seed, outputPath }) {
+async function composeHybrid(theme, scene, models, count, language, seed, logoPath) {
+  const {ink,base,style,key} = theme;
+  const layout = Object.keys(layouts).indexOf(key.layout);
+  const flipped = layout % 2 === 1;
+  const variant = Math.floor(layout / 2);
+  const x = flipped ? 793 : 50;
+  const y = [0,-26,24][variant];
+  const photo = sharp(scene.data);
+  if (flipped) photo.flop();
+  const plate = await photo.resize(width,height).modulate({ saturation:1.12 }).png().toBuffer();
+  const shade = svg(width,height,`<defs>
+    <linearGradient id="shade" x1="${flipped?1:0}" x2="${flipped?0:1}" y1="0" y2="0">
+      <stop stop-color="${base}" stop-opacity=".43"/><stop offset=".31" stop-color="#060713" stop-opacity=".70"/>
+      <stop offset=".68" stop-color="#05040b" stop-opacity=".12"/>
+    </linearGradient></defs><rect width="1280" height="720" fill="url(#shade)"/>`);
+  const layers = [{input:shade}];
+  // Los márgenes, y no las figuras, absorben la inclinación del marco.
+  const boxes = [
+    [[488,32,404,656],[917,31,313,321],[917,368,313,321]],
+    [[856,24,405,672],[509,31,313,321],[509,368,313,321]],
+    [[692,40,366,600],[477,115,204,298],[1069,296,204,298]]
+  ][variant];
+  for (const i of [1,2,0]) {
+    const [bx,by,w,h] = boxes[i];
+    const left = flipped ? width - bx - w : bx;
+    const panel = await portrait(models[i],[left,by,w,h],theme,i===0);
+    layers.push(panel);
+  }
+  const phrase = style[language][(seed + Math.floor(seed / 5)) % 5];
+  const words = phrase.split(' ');
+  const middle = words.length === 2 ? 1 : words[0].length >= words.at(-1).length ? 1 : 2;
+  const lines = [words.slice(0,middle).join(' '), words.slice(middle).join(' ')];
+  for (const [i,line] of lines.entries()) {
+    const w = Math.min(414, line.length * (i ? 102 : 82));
+    const h = Math.min(i ? 130 : 95, Math.floor(w / line.length * 1.8));
+    layers.push(await heading(i ? theme : {...theme,ink:'#ffffff'},language,seed,
+      [x + Math.floor((414-w)/2),y + (i ? 341 : 314-h),w,h],line));
+  }
+  const label = count + (language === 'es' ? ' MODELOS STL' : ' STL MODELS');
+  const labelText = await sharp({text:{text:'<span foreground="'+ink+'" letter_spacing="3000">'+label+'</span>',
+    font:'Arial,DejaVu Sans Bold 46',rgba:true}}).resize(318,33,{fit:'fill'}).png().toBuffer();
+  layers.push({input:svg(414,70,`<path stroke="${ink}" stroke-width="3" d="M0 0H414 M0 68H414"/>`),left:x,top:511+y},
+    {input:labelText,left:x+48,top:529+y});
+  if (logoPath) {
+    const logo = await sharp(logoPath).trim().resize(225,102,{fit:'inside'}).png().toBuffer({resolveWithObject:true});
+    layers.push({input:logo.data,left:x+Math.floor((414-logo.info.width)/2),top:82+y});
+  }
+  return sharp(plate).composite(layers).jpeg({quality:93,chromaSubsampling:'4:4:4'}).toBuffer();
+}
+
+export async function renderThumbnail(models, { channel, language, seed, outputPath, logoPath, hybrid=false, prepare=false, getScene=sceneFor }) {
   const theme = design(channel, seed);
   if (!['es', 'en'].includes(language)) throw new Error('Idioma de miniatura inválido');
   if (!path.isAbsolute(outputPath) || !/\.jpe?g$/i.test(outputPath)) throw new Error('Se requiere una ruta absoluta JPG');
@@ -171,6 +222,18 @@ export async function renderThumbnail(models, { channel, language, seed, outputP
     if (selection.length === 3) break;
   }
   if (selection.length < 3) throw new Error('La miniatura requiere tres modelos distintos');
+  let reason;
+  if (hybrid) {
+    try {
+      const scene = await getScene(theme.style.theme, {prepare});
+      const jpg = await composeHybrid(theme,scene,selection,models.length,language,seed,logoPath);
+      if (jpg.length >= 2000000) throw new Error('JPG demasiado grande');
+      await fs.writeFile(outputPath,jpg);
+      return {...theme.key,mode:'hybrid',background:theme.style.theme+'-v1',cached:scene.cached,costMicroUsd:scene.cost};
+    } catch (e) {
+      reason = e.sceneCode || (e.publicError ? e.message : 'COMPOSITION');
+    }
+  }
   const boxes = layouts[theme.key.layout];
   const layers = [];
   for (const [i, model] of selection.entries()) layers.push(await portrait(model, boxes[i], theme, i === 0));
@@ -178,5 +241,5 @@ export async function renderThumbnail(models, { channel, language, seed, outputP
   const jpeg = await sharp(backdrop(theme)).composite(layers).jpeg({ quality:93, chromaSubsampling:'4:4:4' }).toBuffer();
   if (jpeg.length >= 2000000) throw new Error('La miniatura supera el límite de 2 MB');
   await fs.writeFile(outputPath, jpeg);
-  return theme.key;
+  return hybrid ? {...theme.key,mode:'local',reason} : theme.key;
 }

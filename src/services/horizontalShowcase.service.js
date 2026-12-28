@@ -199,7 +199,7 @@ async function makeCompilation(opts,plan) {
   ensureDirs();
   let video;
   try {
-    const design = await renderThumbnail(models,{channel,language,seed,outputPath});
+    const design = await renderThumbnail(models,{channel,language,seed,outputPath,hybrid:true,logoPath:getLogoAbsPath()});
     video = await renderShowcase(models,{channel,language,seed,logoPath:getLogoAbsPath()});
     const description = await shortenChapterLinks(copy,timestamps,channel);
     if (Buffer.byteLength(description)>4900) throw invalid('Descripción demasiado larga tras crear enlaces');
@@ -565,7 +565,7 @@ export async function getHorizontalHistory() {
 }
 
 // Diagnóstico local o en el VPS. No crea registros, enlaces, marcas de turno ni llamadas de publicación.
-export async function rehearse({render=false}={}) {
+export async function rehearse({render=false,covers=false}={}) {
   const day=bogotaDay();
   const stock=await inventory(day);
   const plans=[];
@@ -574,6 +574,14 @@ export async function rehearse({render=false}={}) {
     const plan=await selection({channelName,facebook:!plans.length},stock);
     const assets=plan.models.map(r=>r.assetId);
     const info={channelName,assets,seconds:plan.totalDurationSec,language:plan.language,title:plan.title};
+    if (covers && assets.length>=18) {
+      const dir=path.resolve('private-media/horizontal/previews');
+      await fs.promises.mkdir(dir,{recursive:true,mode:0o700});
+      const outputPath=path.join(dir,channelName+'.jpg');
+      info.preview=await renderThumbnail(plan.models,{channel:plan.channel,language:plan.language,seed:plan.seed,
+        outputPath,hybrid:true,prepare:true,logoPath:getLogoAbsPath()});
+      await fs.promises.chmod(outputPath,0o600);
+    }
     if (render && !plans.length) {
       ensureDirs();
       const outputPath = path.join(COMPLETED_DIR,'test_'+randomUUID()+'.jpg');
