@@ -58,9 +58,15 @@ export function coverage(rows, now = Date.now()) {
     const plan = post.trendInfo?.plan;
     const targets = plan ? [[plan.platform, plan.accountId]] : [];
     if (!plan) {
-      for (const [platform, field] of Object.entries({ youtube: 'youtubeChannels', facebook: 'facebookPages', instagram: 'instagramAccounts' })) {
-        if (!post.platforms?.includes(platform)) continue;
-        for (const id of post[field] || []) targets.push([platform, id]);
+      for (const platform of post.platforms || []) {
+        if (platform === 'tiktok') continue;
+        const field = { youtube:'youtubeChannels', facebook:'facebookPages', instagram:'instagramAccounts' }[platform];
+        const ids = post[field];
+        if (Array.isArray(ids)) {
+          for (const id of ids) targets.push([platform,id]);
+        } else if (post.status !== 'PUBLISHED' || post.results?.[platform]?.id) {
+          targets.push([platform,'*']);
+        }
       }
       for (const [key, result] of Object.entries(post.results || {})) {
         if (result?.id && !result.simulated && key.includes(':')) targets.push(key.split(/:(.*)/s).slice(0, 2));
@@ -77,7 +83,7 @@ export function coverage(rows, now = Date.now()) {
   return [...channels.values()].map(({ platform, accountId, dates, review }) => {
     let days = 0;
     while (dates.has(bogotaDay(today + days * dayMs))) days++;
-    return { platform, accountId, days, nextGap: bogotaDay(today + days * dayMs), review: review.size };
+    return { platform, accountId, days, nextGap: bogotaDay(today + days * dayMs), review: review.size, coveredDates:[...dates], reviewDates:[...review] };
   });
 }
 

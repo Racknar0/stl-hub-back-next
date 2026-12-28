@@ -91,3 +91,8 @@ test('miniatura diferida aguarda procesamiento, luego se aplica sin volver a pub
   assert.equal(row.trendInfo.coverJob.state,'done');
   assert.equal(row.status,'PUBLISHED');
 });
+
+test('cola anterior distingue todas las cuentas de una selección vacía y excluye TikTok',()=>{
+  const rows=[{platforms:['youtube','facebook','pinterest','tiktok'],youtubeChannels:null,facebookPages:[],status:'PENDING',approved:true,scheduledAt:bogotaTime(day,'10:00')}];
+  assert.deepEqual(coverage(rows,now).map(c=>[c.platform,c.accountId,c.coveredDates]),[['youtube','*',[day]],['pinterest','*',[day]]]);
+});
