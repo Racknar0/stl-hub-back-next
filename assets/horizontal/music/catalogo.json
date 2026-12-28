@@ -1,0 +1,121 @@
+[
+  {
+    "canal": "Ozaru_art",
+    "archivo": "Ozaru_art/01-pulso-de-carmin.mp3",
+    "duracion_s": 54.7,
+    "sha256": "D3CB0C1A4BAE598555034C8BE4E08BF48CBAB26F5953C5AF3D8DB5A93B971BBD",
+    "aprobada": true
+  },
+  {
+    "canal": "Ozaru_art",
+    "archivo": "Ozaru_art/03-barniz-negro.mp3",
+    "duracion_s": 26.69,
+    "sha256": "D419D6F12F4634D1E214FA8390FEA51B925D26C4EEF4B37CDE4FB2983791A68E",
+    "aprobada": true
+  },
+  {
+    "canal": "stlgratis",
+    "archivo": "stlgratis/01-arena-de-hierro.mp3",
+    "duracion_s": 15.49,
+    "sha256": "A6D175CBD25B530495A4DD729497A918781545ED34EE2640660A496D6D510B02",
+    "aprobada": true
+  },
+  {
+    "canal": "stlgratis",
+    "archivo": "stlgratis/02-trono-de-cristal.mp3",
+    "duracion_s": 15.81,
+    "sha256": "E596B0D9BCAD320708F0C5EBF916054CFFB8B602594ACBFD28DB9634B1A77B68",
+    "aprobada": true
+  },
+  {
+    "canal": "stlgratis",
+    "archivo": "stlgratis/03-ultimo-duelo.mp3",
+    "duracion_s": 24.73,
+    "sha256": "4013F8ABFD8A29806A7E58BCA120F3FA97B40345D125E06C755A238C704C4094",
+    "aprobada": true
+  },
+  {
+    "canal": "stl-gratis",
+    "archivo": "stl-gratis/03-motor-de-guerra.mp3",
+    "duracion_s": 42.84,
+    "sha256": "65DAFCF3ABE5F2FD91BD55CA9A5B1BF3C39A571AB4FB718A5943AF91C01D614A",
+    "aprobada": true
+  },
+  {
+    "canal": "stl-gratis",
+    "archivo": "stl-gratis/01-forja-de-titan.mp3",
+    "duracion_s": 15.62,
+    "sha256": "7FF9723E4368399907D58ED1A9050287B13917C8B1D2C04D4E47126711486170",
+    "aprobada": true
+  },
+  {
+    "canal": "stl-gratis",
+    "archivo": "stl-gratis/02-reactor-rojo.mp3",
+    "duracion_s": 54.98,
+    "sha256": "F7FE8AE790B6E0DB138EEAB897D82F036EC76F266D4971AED8F7087EED16E3D1",
+    "aprobada": true
+  },
+  {
+    "canal": "stlgratis",
+    "archivo": "stlgratis/04-corona-del-alba.mp3",
+    "duracion_s": 28.5,
+    "sha256": "7A6D15727588EB9931D2F34EF07C4C7DBFFC17C7764D1FAE8CE29B33350AD5C1",
+    "aprobada": true
+  },
+  {
+    "canal": "stlgratis",
+    "archivo": "stlgratis/05-foso-de-obsidiana.mp3",
+    "duracion_s": 21.21,
+    "sha256": "B802E0192E5D88CE5AD58B1E36392B571520B7ACD797D222EB9E24BC7B37850E",
+    "aprobada": true
+  },
+  {
+    "canal": "stlgratis",
+    "archivo": "stlgratis/06-palacio-de-hielo.mp3",
+    "duracion_s": 21.53,
+    "sha256": "21DD07558A761C52C972FD592E14B79DF81E684E140E7CE86B06C8659ECFF638",
+    "aprobada": true
+  },
+  {
+    "canal": "stl-gratis",
+    "archivo": "stl-gratis/04-prisma-salvaje.mp3",
+    "duracion_s": 21.16,
+    "sha256": "AE988246B4AF43891A429F7F8C8D2951E61DEA9E1392C34B905162C3876C7DC1",
+    "aprobada": true
+  },
+  {
+    "canal": "stl-gratis",
+    "archivo": "stl-gratis/05-corte-laser.mp3",
+    "duracion_s": 27.61,
+    "sha256": "A145258D392BAC5E5F5876727AD400AF958E78DE85252E5515BCFB03F1F66334",
+    "aprobada": true
+  },
+  {
+    "canal": "stl-gratis",
+    "archivo": "stl-gratis/06-acero-vivo.mp3",
+    "duracion_s": 16.54,
+    "sha256": "4ABD39C523F0A034A8298F7538DD59BA3061E0DD098717D3339DD0CE3D65C76B",
+    "aprobada": true
+  },
+  {
+    "canal": "Ozaru_art",
+    "archivo": "Ozaru_art/04-tinta-y-seda.mp3",
+    "duracion_s": 31.57,
+    "sha256": "DBE19548E5A45ED8AC35FA32D47280173E68086F6C4A4FC95F313C73C66DFDB3",
+    "aprobada": true
+  },
+  {
+    "canal": "Ozaru_art",
+    "archivo": "Ozaru_art/05-fuego-barroco.mp3",
+    "duracion_s": 21.38,
+    "sha256": "CBBC9CE1D2E71400BC8DAF46A0AF27A84DCE4BA71A0F13443D5786A5D8A1FA35",
+    "aprobada": true
+  },
+  {
+    "canal": "Ozaru_art",
+    "archivo": "Ozaru_art/06-duende-de-laton.mp3",
+    "duracion_s": 20.02,
+    "sha256": "DED4CA78E70DE670A60D4B686181232C03D177A8649996B4CA3B0AACB208230D",
+    "aprobada": true
+  }
+]

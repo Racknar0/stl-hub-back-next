@@ -1,109 +1,41 @@
 import express from 'express';
 import { requireAuth, requireAdmin } from '../../middlewares/auth.js';
-import horizontalService from '../../services/horizontalShowcase.service.js';
+import service, { prisma } from '../../services/horizontalShowcase.service.js';
+import { uploadLibrary } from '../../controllers/horizontalMedia.controller.js';
+import { invalid } from '../../utils/reelOriginals.js';
 
 const router = express.Router();
+router.use(requireAuth, requireAdmin);
 
-// 1. Estado general, KPIs, canales y próxima recopilación
-router.get('/status', requireAuth, requireAdmin, async (req, res) => {
-  try {
-    const data = await horizontalService.getHorizontalStatus();
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
+const action = fn => async (req,res) => {
+  try { res.json(await fn(req)); }
+  catch (error) {
+    const code = Number(error.status);
+    res.status([400,403,404,409,422].includes(code)?code:500).json({error:String(error.message).split('\n')[0].slice(0,320)});
   }
-});
+};
+function requiredId(req) {
+  const id = req.body?.compilationId;
+  if (!Number.isSafeInteger(id) || id<1) throw invalid('Elige una recopilación');
+  return id;
+}
 
-// 1b. Hora diaria (Colombia) del video automático
-router.put('/daily-time', requireAuth, requireAdmin, async (req, res) => {
-  try {
-    const cfg = await horizontalService.setAutoDailyTime(req.body?.time);
-    res.json({ success: true, time: cfg.time });
-  } catch (error) {
-    res.status(400).json({ error: error.message });
-  }
-});
-
-// 2. Modelos con su estado de rotación / cooldown
-router.get('/models', requireAuth, requireAdmin, async (req, res) => {
-  try {
-    const filter = req.query.filter || 'all';
-    const models = await horizontalService.getHorizontalModels(filter);
-    res.json({ models });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// 3. Historial de recopilaciones publicadas
-router.get('/history', requireAuth, requireAdmin, async (req, res) => {
-  try {
-    const history = await horizontalService.getHorizontalHistory();
-    res.json({ history });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// 4. Regenerar metadata con IA (Gemini) respetando los capítulos
-router.post('/regenerate-metadata', requireAuth, requireAdmin, async (req, res) => {
-  try {
-    const { heroId, channelName, language } = req.body || {};
-    const metadata = await horizontalService.generateAiMetadata({ heroId, channelName, language });
-    res.json({ success: true, ...metadata });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// 5. Generación / Ensamble de una recopilación
-router.post('/generate', requireAuth, requireAdmin, async (req, res) => {
-  if (req.setTimeout) req.setTimeout(600000); // 10 minutos para FFmpeg
-  try {
-    const { heroId, channelName, title, description, tags, language, render } = req.body || {};
-    const result = await horizontalService.createCompilation({
-      heroId,
-      channelName,
-      title,
-      description,
-      tags,
-      language,
-      render: render !== false
-    });
-    res.json({ success: true, compilation: result });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// 6. Publicación inmediata a YouTube
-router.post('/publish', requireAuth, requireAdmin, async (req, res) => {
-  if (req.setTimeout) req.setTimeout(600000); // la subida (o el render si no hay video) puede tardar minutos
-  try {
-    const { compilationId } = req.body || {};
-    // Sin id: publica la última recopilación ya generada; solo si no hay ninguna, genera una nueva
-    let id = compilationId || (await horizontalService.latestReadyCompilation())?.id;
-    if (!id) {
-      const created = await horizontalService.createCompilation({ render: true });
-      id = created.id;
-    }
-    const result = await horizontalService.publishToYouTube(id);
-    res.json({ success: true, published: result });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// 7. Publicación en Facebook (Página en turno): la subida sigue en segundo plano y el panel consulta /status
-router.post('/publish-facebook', requireAuth, requireAdmin, async (req, res) => {
-  try {
-    const id = Number(req.body?.compilationId);
-    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Falta la recopilación a publicar' });
-    const result = await horizontalService.publishToFacebook(id, { background: true });
-    res.json({ success: true, ...result });
-  } catch (error) {
-    res.status(400).json({ error: error.message });
-  }
-});
+router.get('/status',action(()=>service.getHorizontalStatus()));
+router.get('/models',action(async req=>({models:await service.getHorizontalModels(req.query.filter)})));
+router.get('/history',action(async ()=>({history:await service.getHorizontalHistory()})));
+router.put('/daily-time',action(async req=>({success:true,...await service.setAutoDailyTime(req.body?.time,req.body?.enabled)})));
+router.post('/clean',uploadLibrary(prisma,'clean'));
+router.post('/music',uploadLibrary(prisma,'music'));
+router.post('/regenerate-metadata',action(async req=>{
+  const {heroId,channelName,language} = req.body || {};
+  return {success:true,...await service.generateMetadata({heroId,channelName,language})};
+}));
+router.post('/generate',action(async req=>{
+  const {heroId,channelName,language,title,description,tags,selectionIds} = req.body || {};
+  if (!selectionIds || !channelName || req.body?.render!==true) throw invalid('Prepara primero la selección para la vista previa');
+  return {success:true,...await service.startManual({heroId,channelName,language,title,description,tags,selectionIds})};
+}));
+router.post('/publish',action(async req=>({success:true,published:await service.publishToYouTube(requiredId(req))})));
+router.post('/publish-facebook',action(async req=>({success:true,...await service.publishToFacebook(requiredId(req),{background:true})})));
 
 export default router;

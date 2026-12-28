@@ -36,3 +36,6 @@ data/live-translate/
 test_prod/
 tmp/batch-qr/
 tmp/batch-ocr-venv/
+
+# Fuentes privadas de compilaciones
+/private-media/
