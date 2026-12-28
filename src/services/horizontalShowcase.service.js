@@ -199,7 +199,7 @@ async function makeCompilation(opts,plan) {
   ensureDirs();
   let video;
   try {
-    const design = await renderThumbnail(models,{channel,language,seed,day,outputPath,hybrid:true,logoPath:getLogoAbsPath()});
+    const design = await renderThumbnail(models,{channel,language,seed,day,outputPath,hybrid:true,personalize:true,logoPath:getLogoAbsPath()});
     video = await renderShowcase(models,{channel,language,seed,logoPath:getLogoAbsPath()});
     const description = await shortenChapterLinks(copy,timestamps,channel);
     if (Buffer.byteLength(description)>4900) throw invalid('Descripción demasiado larga tras crear enlaces');
@@ -565,7 +565,7 @@ export async function getHorizontalHistory() {
 }
 
 // Diagnóstico local o en el VPS. No crea registros, enlaces, marcas de turno ni llamadas de publicación.
-export async function rehearse({render=false,covers=false}={}) {
+export async function rehearse({render=false,covers=false,personalize=false}={}) {
   const day=bogotaDay();
   const stock=await inventory(day);
   const plans=[];
@@ -579,7 +579,7 @@ export async function rehearse({render=false,covers=false}={}) {
       await fs.promises.mkdir(dir,{recursive:true,mode:0o700});
       const outputPath=path.join(dir,channelName+'.jpg');
       info.preview=await renderThumbnail(plan.models,{channel:plan.channel,language:plan.language,seed:plan.seed,
-        day,outputPath,hybrid:true,prepare:true,logoPath:getLogoAbsPath()});
+        day,outputPath,hybrid:true,prepare:true,personalize,logoPath:getLogoAbsPath()});
       await fs.promises.chmod(outputPath,0o600);
     }
     if (render && !plans.length) {

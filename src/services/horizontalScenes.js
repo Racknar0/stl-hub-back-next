@@ -4,7 +4,7 @@ import sharp from 'sharp';
 import { createHash } from 'node:crypto';
 import { model, storage } from './aiRoutingStore.js';
 
-// Solo el ensayo explícito pide imágenes. Los montajes automáticos nunca hacen llamadas de pago.
+// Los escenarios se preparan una vez. El titular se personaliza por figura y fecha.
 const scenes = {
   atelier: 'A real miniature painter’s oak workbench, splashes of carmine and ochre, worn paintbrushes and pigment jars, warm brass task light from upper left, burnt orange rim lighting, flecks of gold dust',
   gallery: 'An opulent art collector’s empty glass display cases, deep sapphire midnight walls, black marble, gleaming brass mouldings with narrow warm spotlights and prismatic reflections',
@@ -50,19 +50,19 @@ async function validate(buffer) {
   if (gray.stdev < 10 || gray.mean < 12 || gray.mean > 240) throw fail('IMAGE_LIGHT');
 }
 
-async function generate(theme, key, limit, store, send, letters) {
+async function generate(theme, key, limit, store, send, letters, prompt) {
   const ticket = store.reserve(area, reserve, limit);
   let cost = reserve, error;
   try {
     const res = await send('https://api.openai.com/v1/responses', {
-      method:'POST', signal:AbortSignal.timeout(110000),
+      method:'POST', redirect:'error', signal:AbortSignal.timeout(prompt ? 65000 : 110000),
       headers:{ Authorization:'Bearer ' + key, 'Content-Type':'application/json' },
       body:JSON.stringify({
         model, store:false,
-        input:letters ? typographyPrompt(theme) : 'Generate one cinematic photorealistic landscape background plate for a 16:9 editorial cover. ' +
+        input:prompt || (letters ? typographyPrompt(theme) : 'Generate one cinematic photorealistic landscape background plate for a 16:9 editorial cover. ' +
           scenes[theme] + '. Rich tonal separation, atmospheric lighting, realistic film grain, shallow depth of field. ' +
           'Environment only, center-left calm and dark for later typesetting. Keep light and details visible at the outer edges. ' +
-          'No text, characters, figures, people, hands, statues, logos, lettering, signage, watermarks or graphic overlays.',
+          'No text, characters, figures, people, hands, statues, logos, lettering, signage, watermarks or graphic overlays.'),
         tools:[{type:'image_generation', model:'gpt-image-2.5-flare', size:'1536x1024', quality:letters?'high':'medium', output_format:'jpeg'}],
         tool_choice:{type:'image_generation'}, parallel_tool_calls:false
       })
@@ -84,6 +84,12 @@ async function generate(theme, key, limit, store, send, letters) {
   } finally {
     store.finish(ticket, cost, error, false, area);
   }
+}
+
+export async function drawHeadline(prompt) {
+  const settings=storage.config();
+  if (settings.thumbnails !== 'openai' || !storage.key()) throw fail('LOCAL_SELECTED');
+  return generate(null,storage.key(),settings.monthlyUsd,storage,fetch,true,prompt);
 }
 
 export async function sceneFor(theme, { prepare = false, letters = false, store = storage, send = fetch,

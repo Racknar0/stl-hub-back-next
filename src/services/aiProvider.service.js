@@ -94,6 +94,15 @@ async function ask({ area, args, shape, key, settings, db, send, allowFallback }
   }
 }
 
+// Los titulares siguen el selector de miniaturas y nunca se desvían a Google.
+export async function thumbnailJson(instruction,contents,properties,{db=storage,send=globalThis.fetch}={}) {
+  const settings=db.config();
+  if (settings.thumbnails !== 'openai') throw invalid('LOCAL_SELECTED');
+  const args={contents,config:{systemInstruction:instruction,maxOutputTokens:420,abortSignal:AbortSignal.timeout(14000)}};
+  const result=await ask({area:'thumbnails',args,shape:object(properties),key:db.key(),settings,db,send,allowFallback:false});
+  return JSON.parse(result.text);
+}
+
 // Microdólares por token a tarifa estándar, sin cuotas gratuitas ni descuentos.
 // https://aistudio.google.com/docs/pricing y https://cloud.google.com/model-garden/pricing
 const googleRates = new Map([

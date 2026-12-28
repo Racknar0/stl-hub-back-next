@@ -4,6 +4,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
 import { sceneFor, letterSheet } from './horizontalScenes.js';
+import { heroHeadline } from './horizontalHeadline.js';
 
 const run = promisify(execFile);
 const width = 1280;
@@ -246,7 +247,7 @@ async function composeHybrid(theme, scene, models, count, language, seed, logoPa
   return sharp(plate).composite(layers).jpeg({quality:93,chromaSubsampling:'4:4:4'}).toBuffer();
 }
 
-export async function renderThumbnail(models, { channel, language, seed, day, outputPath, logoPath, hybrid=false, prepare=false,
+export async function renderThumbnail(models, { channel, language, seed, day, outputPath, logoPath, hybrid=false, prepare=false, personalize=false,
   getScene=sceneFor, getLetters=letterSheet }) {
   const theme = design(channel, seed);
   if (!['es', 'en'].includes(language)) throw new Error('Idioma de miniatura inválido');
@@ -262,12 +263,24 @@ export async function renderThumbnail(models, { channel, language, seed, day, ou
     try {
       const scene = await getScene(theme.style.theme, {prepare});
       const placement = hybridPlacement(channel, day || new Date(seed%6 * 86400000).toISOString().slice(0,10));
-      const art = await titleArt(theme.style.theme,language,placement,getLetters).catch(()=>null);
+      let art;
+      if (personalize && day) {
+        try {
+          const shot = await frame(selection[0].videoPath,240,390,selection[0].durationSec);
+          const rgb = await sharp(shot).resize(3,3).removeAlpha().raw().toBuffer();
+          const palette = rgb.toString('hex').match(/.{6}/g);
+          art = await heroHeadline({hero:selection[0],language,channel,day,placement,seed,palette});
+        } catch {
+          console.warn('[HORIZONTAL] Se usa el titular de reserva para',channel,day);
+        }
+      }
+      art ||= await titleArt(theme.style.theme,language,placement,getLetters).catch(()=>null);
       const jpg = await composeHybrid(theme,scene,selection,models.length,language,seed,logoPath,placement,art?.buffer);
       if (jpg.length >= 2000000) throw new Error('JPG demasiado grande');
       await fs.writeFile(outputPath,jpg);
       return {...theme.key,layout:placement,typography:art?.name || theme.key.typography,
-        mode:'hybrid',background:theme.style.theme+'-v1',cached:scene.cached,costMicroUsd:scene.cost};
+        mode:'hybrid',background:theme.style.theme+'-v1',cached:scene.cached,sceneCostMicroUsd:scene.cost,
+        ...(art?.phrase && {headline:art.phrase,headlineCached:art.cached})};
     } catch (e) {
       reason = e.sceneCode || (e.publicError ? e.message : 'COMPOSITION');
     }
