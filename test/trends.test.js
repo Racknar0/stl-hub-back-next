@@ -22,15 +22,10 @@ test('parseGoogleTrendsRss lee término y tráfico', () => {
   assert.deepEqual(parseGoogleTrendsRss(xml), [{ term: 'GTA VI release', score: 500000 }, { term: 'Dragon Ball & Daima', score: 20 }]);
 });
 
-test('buildTrendBrief: el puente solo como frase de enganche, nunca en títulos ni hashtags', () => {
-  const brief = buildTrendBrief({
-    related: ['DnD'], keywords: ['treasure chest 3d print'], seasonal: { event: 'Black Friday', daysLeft: 4, angle: 'gift idea' },
-    bridge: { trend: 'GTA VI', hook: 'While we wait for GTA VI on PC, print this chest' }, hashtags: ['DnD', '3DPrinting'],
-  });
-  assert.match(brief, /DnD, treasure chest 3d print/);
-  assert.match(brief, /Black Friday in 4 days/);
-  assert.match(brief, /NEVER put it in the YouTube title, the hashtags or Pinterest/);
+test('buildTrendBrief omite los antiguos puentes y fechas ajenas', () => {
+  assert.equal(buildTrendBrief({ bridge: { trend: 'GTA VI' } }), '');
   assert.equal(buildTrendBrief(null), '');
+  assert.equal(buildTrendBrief([]), '');
 });
 
 test('missingFields: en modo automático sin textos no exige captions; en manual sí', async () => {
@@ -48,17 +43,10 @@ test('parseNewsRss quita el medio del final del titular', async () => {
   assert.deepEqual(parseNewsRss(xml), ['Blizzard reveals WoW Forever event', 'World of Warcraft: what to know']);
 });
 
-test('buildTrendBrief con tendencia caliente: va primero, hashtag y sin puente salvo en la versión permitida', async () => {
-  const { hotHashtag } = await import('../src/services/trends.service.js');
-  assert.equal(hotHashtag('WoW Forever'), 'WoWForever');
-  assert.equal(hotHashtag('avengers: doomsday'), 'AvengersDoomsday');
-  const angle = { hot: 'WoW Forever', related: ['World of Warcraft'], keywords: [], seasonal: null, bridge: { trend: 'Avengers Doomsday', hook: 'x' }, hashtags: [] };
-  const main = buildTrendBrief(angle, { allowBridge: false });
-  assert.match(main, /HOT TOPIC.*"WoW Forever"/);
-  assert.match(main, /#WoWForever as the FIRST hashtag/);
-  assert.match(main, /Do NOT mention "Avengers Doomsday"/);
-  const alt = buildTrendBrief(angle, { allowBridge: true });
-  assert.match(alt, /SECOND line of the caption only/);
+test('buildTrendBrief permite contexto directo sin forzar posiciones ni etiquetas', () => {
+  const brief = buildTrendBrief(['Winged Lion']);
+  assert.match(brief, /Winged Lion/);
+  assert.doesNotMatch(brief, /#|HOT TOPIC|bridge|FIRST hashtag/);
 });
 
 test('deadAssetSearchLink: búsqueda con el nombre limpio del modelo', async () => {

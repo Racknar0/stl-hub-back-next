@@ -255,97 +255,11 @@ function parseJson(text) {
   }
 }
 
-/**
- * Pide a la IA el ángulo de tendencia para un modelo: tendencias que encajan de verdad, fecha cercana útil,
- * un puente creativo con la tendencia más fuerte (aunque no tenga relación) y hashtags/keywords relacionados.
- */
-export async function pickTrendAngle({ asset, trends, events, topic = null, language = 'en' }) {
-  const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (!apiKey) throw new Error('GEMINI_API_KEY not configured');
-  const ai = new GoogleGenAI({ apiKey });
-  const lang = language === 'es' ? 'Spanish' : 'English';
-  const prompt = [
-    'You help a 3D printing site (it SELLS premium STL files) ride today\'s trends in its social posts.',
-    `Write any text values in ${lang}.`,
-    'MODEL OF TODAY\'S POST:',
-    `- Title: ${asset?.titleEn || asset?.title || 'N/A'}`,
-    `- Categories: ${(asset?.categories || []).map(c => c.nameEn || c.name).join(', ') || 'N/A'}`,
-    `- Tags: ${(asset?.tags || []).map(t => t.nameEn || t.name).slice(0, 15).join(', ') || 'N/A'}`,
-    '',
-    ...(topic && (topic.news.length || topic.youtube.length) ? [
-      `WHAT IS HAPPENING NOW IN THE MODEL'S OWN FRANCHISE/THEME (last 3 days; keywords: ${topic.keywords.join(', ')}):`,
-      ...(topic.news.length ? [`- News headlines: ${topic.news.join(' | ')}`] : []),
-      ...(topic.youtube.length ? [`- Most viewed YouTube videos: ${topic.youtube.join(' | ')}`] : []),
-      'PRIORITY: if these show a hot topic (a launch, expansion, event, anniversary, trailer, season, update, movie, announcement), put its exact popular name FIRST in "related", add it to "keywords" and to "hashtags" (e.g. WoWForever). This is the best possible trend because it is related to the model.',
-      'IGNORE negative topics (layoffs, lawsuits, deaths, scandals, controversies, outages, price hikes).',
-      '',
-    ] : []),
-    'TODAY\'S GENERAL TRENDS BY SOURCE:',
-    ...Object.entries(trends || {}).map(([s, list]) => `- ${s}: ${list.join(' | ')}`),
-    '',
-    `UPCOMING DATES: ${events?.length ? events.map(e => `${e.name} in ${e.daysLeft} days`).join(', ') : 'none soon'}`,
-    '',
-    'Return ONLY JSON with this shape:',
-    '{"hot": "the exact popular name of a HOT topic of the model\'s own franchise/theme right now (launch, expansion, event, trailer, season, movie, announcement), e.g. \\"WoW Forever\\"; null if there is none (the franchise name alone is NOT a hot topic)",',
-    ' "related": ["trends/keywords GENUINELY related to the model: same franchise, character, theme, genre, or what the object is used for"],',
-    ' "keywords": ["up to 4 search phrases people type that fit the model and today (for YouTube/Pinterest titles)"],',
-    ' "seasonal": {"event": "upcoming date that fits", "daysLeft": 0, "angle": "e.g. gift idea, Halloween decor"} or null,',
-    ' "bridge": {"trend": "the strongest trend of the day, even if unrelated", "hook": "ONE short, witty opening line that links that trend with the model WITHOUT lying (e.g. \\"While we wait for GTA VI on PC, print this epic treasure chest\\")"} or null,',
-    ' "hashtags": ["up to 5 hashtags without #, CamelCase, that are RELATED to the model or to the 3D printing niche and trending if possible"]}',
-    'RULES: never claim the model belongs to an unrelated franchise; the bridge must read as a playful comparison, not as a fact about the model;',
-    'skip tragedies, deaths, disasters, politics, crime and elections for the bridge (use the next strongest trend);',
-    'the STL files are PAID: never write free, gratis or similar; no URLs.',
-  ].join('\n');
-  const response = await ai.models.generateContent({
-    model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
-    contents: [prompt],
-    config: { responseMimeType: 'application/json', temperature: 0.8 },
-  });
-  const p = parseJson(response?.text);
-  const clean = (v) => String(v || '').trim();
-  const hot = clean(p.hot) && !/^null$/i.test(clean(p.hot)) ? clean(p.hot).slice(0, 60) : null;
-  return {
-    hot,
-    related: (Array.isArray(p.related) ? p.related : []).map(clean).filter(Boolean).slice(0, 6),
-    keywords: (Array.isArray(p.keywords) ? p.keywords : []).map(clean).filter(Boolean).slice(0, 4),
-    seasonal: p.seasonal?.event ? { event: clean(p.seasonal.event), daysLeft: Number(p.seasonal.daysLeft) || null, angle: clean(p.seasonal.angle) } : null,
-    bridge: p.bridge?.trend && p.bridge?.hook && !/\b(free|gratis|gratuit)/i.test(p.bridge.hook) ? { trend: clean(p.bridge.trend), hook: clean(p.bridge.hook) } : null,
-    hashtags: (Array.isArray(p.hashtags) ? p.hashtags : []).map(h => String(h).replace(/[#\s]+/g, '')).filter(Boolean).slice(0, 5),
-  };
+/** Solo aporta contexto opcional que ya figura en la ficha del modelo. */
+export function buildTrendBrief(terms) {
+  return terms?.length
+    ? 'Optional exact model terms: ' + terms.join(', ') + '. Use only when natural. Keep the model first. No news, forced hashtags or unrelated references.'
+    : '';
 }
 
-/**
- * Brief que se añade a los prompts de textos: qué se puede usar y dónde. Las tendencias relacionadas y la fecha van
- * en cualquier campo; el puente (tendencia sin relación) solo como frase de enganche de los textos sociales.
- */
-export function buildTrendBrief(angle, { allowBridge = true } = {}) {
-  if (!angle) return '';
-  const lines = ["## TODAY'S TREND BRIEF (use it to get more reach, following these rules)"];
-  if (angle.hot) {
-    // Tendencia caliente de la propia saga: es lo que más vistas trae, va en títulos, primera línea y hashtags
-    lines.push(`- HOT TOPIC of the model's own franchise right now: "${angle.hot}". It is the TOP priority and it IS related to the model:`);
-    lines.push(`  · put "${angle.hot}" in every title (YouTube, Pinterest), right after the model name (e.g. "Thrall – ${angle.hot} Warchief 3D Printable Bust");`);
-    lines.push(`  · mention it naturally in the FIRST line of every caption/description (e.g. "${angle.hot} has fans buzzing…"), each version with different wording;`);
-    lines.push(`  · include the hashtag #${hotHashtag(angle.hot)} as the FIRST hashtag.`);
-  }
-  if (angle.related.length || angle.keywords.length) lines.push(`- Related trends/keywords (OK anywhere: titles, descriptions, hashtags): ${[...angle.related, ...angle.keywords].join(', ')}`);
-  if (angle.seasonal) lines.push(`- Seasonal angle (OK anywhere, secondary): ${angle.seasonal.event}${angle.seasonal.daysLeft != null ? ` in ${angle.seasonal.daysLeft} days` : ''} → ${angle.seasonal.angle}`);
-  if (angle.bridge && allowBridge) {
-    lines.push(angle.hot
-      ? `- Optional playful aside with an UNRELATED trend ("${angle.bridge.trend}"): you may add it as a SECOND line of the caption only, never as the opening, never in titles, hashtags or Pinterest. Suggested: "${angle.bridge.hook}".`
-      : `- Bridge hook with an UNRELATED trend ("${angle.bridge.trend}"): use it ONLY as the opening line of social captions (Instagram/Facebook bodies) and optionally in the YouTube description. NEVER put it in the YouTube title, the hashtags or Pinterest texts. Suggested line: "${angle.bridge.hook}" (rephrase it).`);
-  } else if (angle.bridge) {
-    lines.push(`- Do NOT mention "${angle.bridge.trend}" or any other unrelated trend in this version.`);
-  }
-  if (angle.hashtags.length) lines.push(`- Trending hashtags you may use (they are related to the model or the niche): ${angle.hashtags.join(', ')}`);
-  lines.push('- Never pretend the model is part of an unrelated franchise. Keep the model name first in titles.');
-  lines.push('- Write correct, natural English or Spanish (articles a/an, agreement); no repeated openings across versions.');
-  return lines.join('\n');
-}
-
-/** Hashtag de una tendencia: "WoW Forever" -> "WoWForever" (sin espacios ni signos, respeta mayúsculas). */
-export function hotHashtag(text) {
-  return String(text || '').split(/[^\p{L}\p{N}]+/u).filter(Boolean).map(w => w[0].toUpperCase() + w.slice(1)).join('').slice(0, 50);
-}
-
-export default { collectTrends, checkTrendsHealth, startTrendsScheduler, latestTrends, upcomingEvents, pickTrendAngle, buildTrendBrief, hotHashtag, parseGoogleTrendsRss, parseNewsRss, topicKeywords, topicTrends };
+export default { collectTrends, checkTrendsHealth, startTrendsScheduler, latestTrends, upcomingEvents, buildTrendBrief, parseGoogleTrendsRss, parseNewsRss, topicKeywords, topicTrends };

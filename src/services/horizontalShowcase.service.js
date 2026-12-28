@@ -1,3 +1,4 @@
+import { isOriginal, legacyOnly, invalid } from '../utils/reelOriginals.js';
 import fs from 'fs';
 import path from 'path';
 import { exec } from 'child_process';
@@ -118,7 +119,7 @@ async function shortenChapterLinks(description, timestamps, channel) {
 // Segundos que dura cada modelo en la recopilación (YouTube exige capítulos de 10 s como mínimo)
 const CLIP_SECONDS = 10;
 
-const hasVideoFile = (m) => Boolean(m?.videoPath) && fs.existsSync(path.resolve('uploads', String(m.videoPath).replace(/^\/+/, '')));
+const hasVideoFile = (m) => !isOriginal(m) && Boolean(m?.videoPath) && fs.existsSync(path.resolve('uploads', String(m.videoPath).replace(/^\/+/, '')));
 
 // Link a la página del modelo en stlgratis.com (/es/asset/<slug> o /en/asset/<slug>), con UTM para medir el tráfico
 function modelLink(asset, reel, language) {
@@ -150,6 +151,7 @@ export async function getUpcomingSelection(heroId = null, language = 'es', { exc
   let hero = null;
   if (heroId) {
     hero = await prisma.reelPost.findUnique({ where: { id: Number(heroId) } });
+    if (isOriginal(hero)) throw invalid('Este original aún no está autorizado para recopilaciones', 409);
   }
 
   const now = new Date();
@@ -160,7 +162,7 @@ export async function getUpcomingSelection(heroId = null, language = 'es', { exc
     // 1. Prioridad: Reel publicado hoy
     hero = await prisma.reelPost.findFirst({
       where: {
-        approved: true,
+        ...legacyOnly, approved: true,
         status: 'PUBLISHED',
         publishedAt: { gte: startOfDay, lte: endOfDay }
       },
@@ -172,7 +174,7 @@ export async function getUpcomingSelection(heroId = null, language = 'es', { exc
     // 2. Prioridad: Último reel publicado en general
     hero = await prisma.reelPost.findFirst({
       where: {
-        approved: true,
+        ...legacyOnly, approved: true,
         status: 'PUBLISHED'
       },
       orderBy: { publishedAt: 'desc' }
@@ -182,7 +184,7 @@ export async function getUpcomingSelection(heroId = null, language = 'es', { exc
   if (!hero) {
     // 3. Fallback: Reel programado más reciente
     hero = await prisma.reelPost.findFirst({
-      where: { approved: true },
+      where: { ...legacyOnly, approved: true },
       orderBy: [{ scheduledAt: 'desc' }, { id: 'desc' }]
     });
   }
@@ -195,14 +197,14 @@ export async function getUpcomingSelection(heroId = null, language = 'es', { exc
   const order = [{ horizontalUsesCount: 'asc' }, { lastUsedInHorizontal: 'asc' }, { id: 'desc' }];
   const poolFor = async (blocked) => {
     let pool = await prisma.reelPost.findMany({
-      where: { id: { notIn: [heroExcludeId, ...blocked] }, approved: true, OR: [{ status: 'PUBLISHED' }, { scheduledAt: { lte: now } }] },
+      where: { id: { notIn: [heroExcludeId, ...blocked] }, ...legacyOnly, approved: true, OR: [{ status: 'PUBLISHED' }, { scheduledAt: { lte: now } }] },
       orderBy: order,
       take: 45,
     });
     // Si hay menos de 19 publicados, completar con otros reels aprobados del catálogo
     if (pool.length < 19) {
       const additional = await prisma.reelPost.findMany({
-        where: { id: { notIn: [heroExcludeId, ...blocked, ...pool.map(m => m.id)] }, approved: true },
+        where: { id: { notIn: [heroExcludeId, ...blocked, ...pool.map(m => m.id)] }, ...legacyOnly, approved: true },
         orderBy: order,
         take: 19 - pool.length,
       });
@@ -440,7 +442,7 @@ export async function getHorizontalStatus() {
   const todayChannel = channels.find(c => c.status === 'today')?.name || ROTATION_ORDER[0];
   const currentLang = await getNextLanguage();
 
-  const totalModels = await prisma.reelPost.count({ where: { approved: true } });
+  const totalModels = await prisma.reelPost.count({ where: { ...legacyOnly, approved: true } });
   const selection = await getUpcomingSelection(null, currentLang);
 
   const heroTitle = selection.hero?.assetTitle || selection.hero?.title || '';
@@ -562,7 +564,7 @@ export async function getHorizontalModels(filter = 'all') {
   const turnIds = new Set(selection.allSelected.map(m => m.id));
 
   const allPosts = await prisma.reelPost.findMany({
-    where: { approved: true },
+    where: { ...legacyOnly, approved: true },
     orderBy: [{ id: 'desc' }]
   });
 
@@ -874,6 +876,7 @@ async function facebookTexts(record, page) {
 
   const ids = (Array.isArray(record.modelIds) ? record.modelIds : []).map(Number).filter(Boolean);
   const reels = ids.length ? await prisma.reelPost.findMany({ where: { id: { in: ids } } }) : [];
+  if (reels.some(isOriginal)) throw invalid('La selección contiene originales sin autorización para largos', 409);
   const reelMap = new Map(reels.map(r => [r.id, r]));
   const assetIds = reels.map(r => r.assetId).filter(Boolean);
   const assets = assetIds.length
@@ -1127,7 +1130,7 @@ export async function publishDueHorizontal({ notify } = {}) {
     const recentInChannel = await usedInChannel(channel);
     // Cada canal abre con un reel distinto: el más reciente publicado que no haya salido hoy en ningún video
     const recent = await prisma.reelPost.findMany({
-      where: { status: 'PUBLISHED', approved: true, id: { notIn: used.modelIds.length ? used.modelIds : [0] } },
+      where: { status: 'PUBLISHED', ...legacyOnly, approved: true, id: { notIn: used.modelIds.length ? used.modelIds : [0] } },
       orderBy: { publishedAt: 'desc' },
       take: 15,
     });

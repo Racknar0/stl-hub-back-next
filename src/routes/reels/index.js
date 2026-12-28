@@ -1,3 +1,7 @@
+import { coverage } from '../../services/reelPlans.service.js';
+import { uploadOriginal, reserveMonth, editCover, retryCover } from '../../controllers/reelOriginals.controller.js';
+import { assertDestination, bogotaDay, hasRealResults, isOriginal, legacyOnly } from '../../utils/reelOriginals.js';
+import { hasBase, manualChanges } from '../../utils/reelCopy.js';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -87,6 +91,12 @@ const assetIdFromName = (name) => {
 };
 
 // 1. Subir uno o varios videos: cada uno se convierte en un borrador de la bandeja (sin textos todavía)
+router.post('/originals', requireAuth, requireAdmin, uploadOriginal(uploadVideos, prisma, assetLink));
+
+router.post('/originals/calendar', requireAuth, requireAdmin, reserveMonth(prisma));
+router.post('/:id/cover', requireAuth, requireAdmin, editCover(prisma));
+router.post('/:id/cover/retry', requireAuth, requireAdmin, retryCover(prisma));
+
 router.post('/upload', requireAuth, requireAdmin, (req, res) => {
   uploadVideos.array('videos', 200)(req, res, async (err) => {
     if (err) return res.status(400).json({ error: err.message });
@@ -99,6 +109,10 @@ router.post('/upload', requireAuth, requireAdmin, (req, res) => {
       // La interfaz puede pedir redes concretas (p. ej. el modo enfocado en una sola red)
       let requested = [];
       try { requested = normalizePlatforms(JSON.parse(req.body.platforms || '[]')); } catch { /* las de por defecto */ }
+      if (req.body.platforms && !requested.length) {
+        await Promise.all(req.files.map(f => fs.promises.rm(f.path,{force:true})));
+        return res.status(400).json({ error:'Destino no admitido' });
+      }
       const platforms = requested.length ? requested : await defaultPlatforms();
       const posts = [];
       for (const [i, file] of req.files.entries()) {
@@ -145,15 +159,17 @@ router.post('/ai-generate', requireAuth, requireAdmin, async (req, res) => {
     const ids = Array.isArray(req.body.ids) ? req.body.ids.map(Number).filter(Boolean) : null;
     const posts = await prisma.reelPost.findMany({
       where: ids?.length
-        ? { id: { in: ids }, status: { not: 'PUBLISHED' }, aiStatus: { not: 'PROCESSING' } }
+        ? { ...legacyOnly, id: { in: ids }, status: { not: 'PUBLISHED' }, aiStatus: { not: 'PROCESSING' } }
         // Sin ids: solo los reels en modo manual (los automáticos generan sus textos solos antes de publicar)
-        : { status: { not: 'PUBLISHED' }, aiStatus: { in: ['NONE', 'ERROR'] }, textMode: 'manual' },
+        : { ...legacyOnly, status: { not: 'PUBLISHED' }, aiStatus: { in: ['NONE', 'ERROR'] }, textMode: 'manual' },
       orderBy: { createdAt: 'asc' },
-      select: { id: true },
-    });
+    }).then(rows => rows.filter(post => !post.publishing && !hasRealResults(post) && !hasBase(post)));
     if (!posts.length) return res.json({ queued: 0 });
-    // Se marcan como "procesando" ya, para que la interfaz lo muestre sin esperar a la cola
-    await prisma.reelPost.updateMany({ where: { id: { in: posts.map(p => p.id) } }, data: { aiStatus: 'PROCESSING', aiError: null } });
+    // Una edición manual entre consulta y encolado invalida ese trabajo.
+    await prisma.reelPost.updateMany({
+      where: { OR: posts.map(({ id, updatedAt }) => ({ id, updatedAt })), publishing: false },
+      data: { aiStatus: 'PROCESSING', aiError: null },
+    });
     reels.enqueueAi(posts.map(p => p.id));
     res.json({ queued: posts.length });
   } catch (error) { sendError(res, error); }
@@ -185,12 +201,17 @@ router.get('/month', requireAuth, requireAdmin, async (req, res) => {
         .map(r => new Date(r.publishedAt))
         .filter(d => !Number.isNaN(+d))
         .sort((a, b) => a - b)[0];
-      if (!firstAt || firstAt >= new Date(post.scheduledAt)) return post;
+      if (isOriginal(post) || !firstAt || firstAt >= new Date(post.scheduledAt)) return post;
       return { ...post, scheduledAt: firstAt, ...(post.publishedAt && new Date(post.publishedAt) > firstAt && { publishedAt: firstAt }) };
-    }).filter(p => new Date(p.scheduledAt) >= new Date(y, m, 1) && new Date(p.scheduledAt) < new Date(y, m + 1, 1));
+    }).filter(p => isOriginal(p)
+      ? bogotaDay(p.scheduledAt).slice(0, 7) === String(y) + '-' + String(m + 1).padStart(2, '0')
+      : new Date(p.scheduledAt) >= new Date(y, m, 1) && new Date(p.scheduledAt) < new Date(y, m + 1, 1));
     const postsByDay = {};
     // Normalmente 1 por día, pero "Publicar ahora" puede sumar otro al día de hoy
-    for (const post of posts) (postsByDay[new Date(post.scheduledAt).getDate()] ??= []).push(post);
+    for (const post of posts) {
+      const day = isOriginal(post) ? Number(bogotaDay(post.scheduledAt).slice(-2)) : new Date(post.scheduledAt).getDate();
+      (postsByDay[day] ??= []).push(post);
+    }
     res.json({ postsByDay });
   } catch (error) { sendError(res, error); }
 });
@@ -207,11 +228,15 @@ router.get('/stats', requireAuth, requireAdmin, async (req, res) => {
       prisma.reelPost.count({ where: { status: { not: 'PUBLISHED' }, aiStatus: { in: ['NONE', 'ERROR'] } } }),
     ]);
     // Días seguidos cubiertos desde hoy (o mañana si hoy ya se publicó)
-    const upcoming = await prisma.reelPost.findMany({ where: { scheduledAt: { gte: new Date(new Date().setHours(0, 0, 0, 0)) } }, select: { scheduledAt: true } });
-    const days = new Set(upcoming.map(p => dayKey(p.scheduledAt)));
+    const upcoming = await prisma.reelPost.findMany({
+      where: { scheduledAt: { gte: new Date(Date.now() - 86400000) } },
+      select: { scheduledAt:true, status:true, approved:true, trendInfo:true, platforms:true,
+        youtubeChannels:true, instagramAccounts:true, facebookPages:true, results:true },
+    });
+    const days = new Set(upcoming.filter(r => r.approved || r.status === 'PUBLISHED').map(p => dayKey(p.scheduledAt)));
     let coveredDays = 0;
     for (let d = new Date(); days.has(dayKey(d)); d.setDate(d.getDate() + 1)) coveredDays++;
-    res.json({ published, scheduled, pendingReview, tray, failed, noMetadata, coveredDays });
+    res.json({ published, scheduled, pendingReview, tray, failed, noMetadata, coveredDays, coverage:coverage(upcoming), today:bogotaDay(Date.now()) });
   } catch (error) { sendError(res, error); }
 });
 
@@ -444,8 +469,12 @@ router.post('/:id/assign', requireAuth, requireAdmin, async (req, res) => {
 router.post('/:id/ai', requireAuth, requireAdmin, async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
+    const existing = await prisma.reelPost.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Reel no encontrado' });
+    if (isOriginal(existing) || hasRealResults(existing) || existing.publishing) return res.status(409).json({ error: 'Reel protegido' });
+    if (hasBase(existing) && req.body.replaceTexts !== true) return res.status(409).json({ error: 'Confirma el reemplazo del texto existente' });
     const { notes, language, assetId } = req.body;
-    if (assetId !== undefined) await prisma.reelPost.update({ where: { id }, data: { assetId: assetId ? parseInt(assetId, 10) : null, assetTitle: null, link: null } });
+    if (assetId !== undefined) await prisma.reelPost.update({ where: { id, updatedAt: existing.updatedAt }, data: { assetId: assetId ? parseInt(assetId, 10) : null, assetTitle: null, link: null } });
     const post = await reels.processReelAi(id, { notes, language });
     if (!post) return res.status(404).json({ error: 'Reel no encontrado' });
     if (post.aiStatus === 'ERROR') return res.status(500).json({ error: post.aiError, post });
@@ -459,7 +488,7 @@ router.put('/:id', requireAuth, requireAdmin, async (req, res) => {
     const id = parseInt(req.params.id, 10);
     const existing = await prisma.reelPost.findUnique({ where: { id } });
     if (!existing) return res.status(404).json({ error: 'Reel no encontrado' });
-    if (existing.status === 'PUBLISHED') return res.status(400).json({ error: 'Un reel publicado no se puede editar' });
+    if (hasRealResults(existing)) return res.status(400).json({ error: 'Un reel publicado no se puede editar' });
     if (existing.publishing) return res.status(409).json({ error: 'El reel se está publicando ahora mismo' });
 
     const b = req.body;
@@ -486,15 +515,26 @@ router.put('/:id', requireAuth, requireAdmin, async (req, res) => {
     if (b.textMode !== undefined) {
       if (!['auto', 'manual'].includes(b.textMode)) return res.status(400).json({ error: 'Modo de textos inválido' });
       data.textMode = b.textMode;
-      // Al volver a automático se regeneran con las tendencias del día de publicación
+      if (b.textMode === 'auto' && existing.textMode === 'manual' && hasBase(existing)) {
+        return res.status(409).json({ error: 'El texto manual está protegido. Mantén el modo manual para conservarlo.' });
+      }
+      // Solo los borradores vacíos pueden activar generación automática
       if (b.textMode === 'auto' && existing.textMode !== 'auto') Object.assign(data, { autoTextsAt: null, trendInfo: null });
     }
+    if (manualChanges(existing, data)) Object.assign(data, {
+      textMode: 'manual', aiGenerated: false, autoTextsAt: null,
+      ...(!isOriginal(existing) && { trendInfo: null }),
+      ...(existing.aiStatus === 'PROCESSING' && { aiStatus: 'NONE' }),
+    });
     if (b.platforms !== undefined) {
       const targets = normalizePlatforms(b.platforms);
       if (!targets.length) return res.status(400).json({ error: 'Elige al menos una red' });
       data.platforms = targets;
     }
-    if (b.time !== undefined) {
+    if (isOriginal(existing) && b.time !== undefined && b.time !== assertDestination(existing).time) {
+      return res.status(409).json({ error: 'El original conserva la hora de Bogotá del manifiesto' });
+    }
+    if (!isOriginal(existing) && b.time !== undefined) {
       if (!existing.scheduledAt) return res.status(400).json({ error: 'Asigna primero un día' });
       if (!/^\d{2}:\d{2}$/.test(b.time)) return res.status(400).json({ error: 'Hora inválida' });
       const [hh, mm] = b.time.split(':').map(Number);
@@ -507,7 +547,23 @@ router.put('/:id', requireAuth, requireAdmin, async (req, res) => {
       if (b.assetId && !asset) return res.status(404).json({ error: 'Asset no encontrado' });
       Object.assign(data, { assetId: asset?.id ?? null, assetTitle: asset ? (asset.titleEn || asset.title) : null, link: assetLink(asset, existing.language) });
     }
+    if (isOriginal(existing)) {
+      assertDestination({ ...existing, ...data });
+      if (b.approved && (!existing.scheduledAt || +existing.scheduledAt <= Date.now())) {
+        return res.status(409).json({ error: 'Asigna un día futuro antes de aprobar el original' });
+      }
+      if (manualChanges(existing, data) && existing.trendInfo.review) {
+        data.trendInfo = { ...existing.trendInfo, review: { ...existing.trendInfo.review, state:'edited' } };
+      }
+      if (b.hybrid !== undefined && b.hybrid !== !!existing.trendInfo.plan.hybrid) {
+        if (typeof b.hybrid !== 'boolean') return res.status(400).json({ error:'Modo inválido' });
+        data.trendInfo = { ...existing.trendInfo, review:null, plan:{ ...existing.trendInfo.plan, hybrid:b.hybrid } };
+      }
+      // Guardar cambios (incluidos los permisos de TikTok) exige revisar de nuevo.
+      data.approved = false;
+    }
     if (b.approved !== undefined) {
+      if (typeof b.approved !== 'boolean') return res.status(400).json({ error: 'Aprobación inválida' });
       if (b.approved) {
         const missing = reels.missingFields({ ...existing, ...data });
         if (missing.length) return res.status(400).json({ error: `Antes de aprobar falta: ${missing.join(', ')}` });
@@ -515,7 +571,7 @@ router.put('/:id', requireAuth, requireAdmin, async (req, res) => {
       data.approved = !!b.approved;
       if (existing.status === 'FAILED') Object.assign(data, { status: 'PENDING', errorMessage: null });
     }
-    const post = await prisma.reelPost.update({ where: { id }, data });
+    const post = await prisma.reelPost.update({ where: { id, updatedAt: existing.updatedAt, publishing: false }, data });
     res.json({ post });
   } catch (error) { sendError(res, error); }
 });
@@ -537,7 +593,7 @@ router.post('/:id/auto-texts', requireAuth, requireAdmin, async (req, res) => {
     if (!existing) return res.status(404).json({ error: 'Reel no encontrado' });
     if (existing.status === 'PUBLISHED' || existing.publishing) return res.status(400).json({ error: 'Este reel ya se publicó o se está publicando' });
     res.json({ post: await reels.generateAutoTexts(id) });
-  } catch (error) { res.status(500).json({ error: error.message }); }
+  } catch (error) { sendError(res, error); }
 });
 
 // 12d. Tendencias de hoy y fechas próximas (las que usan los textos automáticos)
@@ -550,6 +606,7 @@ router.post('/:id/publish', requireAuth, requireAdmin, async (req, res) => {
   try {
     const post = await prisma.reelPost.findUnique({ where: { id: parseInt(req.params.id, 10) } });
     if (!post) return res.status(404).json({ error: 'Reel no encontrado' });
+    if (isOriginal(post)) return res.status(409).json({ error: 'Los originales solo salen con programación y aprobación explícitas' });
     if (post.status === 'PUBLISHED') return res.status(400).json({ error: 'Este reel ya está publicado' });
     if (post.publishing) return res.status(409).json({ error: 'Este reel ya se está publicando' });
     const missing = reels.missingFields(post);
@@ -565,7 +622,7 @@ router.post('/:id/publish', requireAuth, requireAdmin, async (req, res) => {
     // Publicar ahora ocupa el día de hoy: si hoy tenía otro reel sin publicar, vuelve a la bandeja
     const now = new Date();
     await prisma.reelPost.updateMany({
-      where: { id: { not: post.id }, status: { not: 'PUBLISHED' }, publishing: false, scheduledAt: { gte: new Date(now.getFullYear(), now.getMonth(), now.getDate()), lt: new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1) } },
+      where: { ...legacyOnly, id: { not: post.id }, status: { not: 'PUBLISHED' }, publishing: false, scheduledAt: { gte: new Date(now.getFullYear(), now.getMonth(), now.getDate()), lt: new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1) } },
       data: { scheduledAt: null },
     });
     const dated = await prisma.reelPost.update({ where: { id: post.id }, data: { scheduledAt: now, approved: true } });

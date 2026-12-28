@@ -5,6 +5,7 @@
  * Uso: node --env-file=.env scripts/publishReelToPinterest.js [idReel] [--link=<url>]
  *      (sin id: el último reel publicado que aún no está en Pinterest; --link cambia el enlace del pin para probar)
  */
+import { isOriginal, legacyOnly } from '../src/utils/reelOriginals.js';
 import { PrismaClient } from '@prisma/client';
 import pinterestPublisher from '../src/services/pinterestPublisher.service.js';
 import { pinterestTexts, pinterestLink, toAbsVideoPath } from '../src/services/reels.service.js';
@@ -18,9 +19,10 @@ async function main() {
   if (idArg) {
     post = await prisma.reelPost.findUnique({ where: { id: idArg } });
   } else {
-    const recent = await prisma.reelPost.findMany({ where: { status: 'PUBLISHED' }, orderBy: { publishedAt: 'desc' }, take: 20 });
+    const recent = await prisma.reelPost.findMany({ where: { ...legacyOnly, status: 'PUBLISHED' }, orderBy: { publishedAt: 'desc' }, take: 20 });
     post = recent.find(p => !(p.results && typeof p.results === 'object' && p.results.pinterest?.id));
   }
+  if (isOriginal(post)) throw new Error('Importa un destino explícito para Pinterest');
   if (!post) throw new Error('No se encontró el reel');
   const results = post.results && typeof post.results === 'object' ? { ...post.results } : {};
   if (results.pinterest?.id) throw new Error(`El reel ${post.id} ya está en Pinterest: ${results.pinterest.url}`);

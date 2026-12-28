@@ -1,11 +1,15 @@
+import { assertDestination, hasRealResults, invalid, isOriginal, legacyOnly, originalTarget, scheduleOriginal } from '../utils/reelOriginals.js';
+import { canGenerate, directTerms, hasBase, trendDecision } from '../utils/reelCopy.js';
+import { connectedAccount } from './reelOriginals.service.js';
 import fs from 'fs';
 import path from 'path';
 import { PrismaClient } from '@prisma/client';
 import { generateReelTexts, generateYoutubeVariant, generateFacebookVariant, generateInstagramVariant, generatePinterestTexts, mockReelTexts, isMockAi, captionBody } from './reelsAi.service.js';
 import { metaConfigured, listFacebookPages, listInstagramAccounts, publishInstagramReel, publishFacebookReel, commentOnPublishedReel } from './metaReels.service.js';
 import { dispatchReelNotification } from '../utils/reelsNotifications.js';
-import { uploadShort, connectionStatus as youtubeStatus, listChannels as youtubeChannels } from './youtube.service.js';
-import { publishVideo as publishTiktokVideo, tiktokOptionsProblem } from './tiktok.service.js';
+import { runCovers, removeCover } from './reelCovers.service.js';
+import { reviewHybrid } from './reelPlans.service.js';
+import { setShortCover, uploadShort, connectionStatus as youtubeStatus, listChannels as youtubeChannels } from './youtube.service.js';
 import { publishVideo as publishThreadsVideo, connectionStatus as threadsStatus, listAccounts as threadsAccounts, threadsText } from './threads.service.js';
 import { accountVariantIndex, buildThreadsTargets } from '../utils/reelAccountGroups.js';
 import { publishVideo as publishBlueskyVideo, connectionStatus as blueskyStatus, blueskyText } from './bluesky.service.js';
@@ -15,11 +19,11 @@ import { getChannelVariantVideo, cleanVariants } from './reelsVideoVariants.serv
 import { publishDueHorizontal } from './horizontalShowcase.service.js';
 import { shortOrLong, setFixedLink, BIO_CODE } from './shortLinks.service.js';
 import pinterestPublisher from './pinterestPublisher.service.js';
-import { latestTrends, upcomingEvents, pickTrendAngle, buildTrendBrief, hotHashtag, topicTrends } from './trends.service.js';
+import { latestTrends, upcomingEvents, buildTrendBrief, topicTrends } from './trends.service.js';
 
 const prisma = new PrismaClient();
 
-export const PLATFORMS = ['instagram', 'facebook', 'youtube', 'tiktok', 'threads', 'pinterest', 'bluesky', 'tumblr', 'mastodon'];
+export const PLATFORMS = ['instagram', 'facebook', 'youtube', 'threads', 'pinterest', 'bluesky', 'tumblr', 'mastodon'];
 const SETTINGS = { defaultTime: 'REELS_DEFAULT_TIME', timeSpread: 'REELS_TIME_SPREAD', language: 'REELS_LANGUAGE', youtubePrivacy: 'REELS_YOUTUBE_PRIVACY' };
 const DEFAULTS = { defaultTime: '18:00', timeSpread: 60, language: 'es', youtubePrivacy: 'public' };
 const YOUTUBE_PRIVACY = ['private', 'unlisted', 'public'];
@@ -149,13 +153,14 @@ export async function loadAssetImageParts(asset, limit = 3) {
 
 // ---------- IA ----------
 /** Genera los textos de un reel y, si no tiene asset, intenta encontrarlo en el catálogo. */
-export async function processReelAi(postId, { notes, language, trendBrief = '', trendBriefAlt = '' } = {}) {
+export async function processReelAi(postId, { notes, language, trendBrief = '', snapshot, queued = false } = {}) {
   const post = await prisma.reelPost.findUnique({ where: { id: postId } });
   if (!post) return null;
-  await prisma.reelPost.update({ where: { id: postId }, data: { aiStatus: 'PROCESSING', aiError: null } });
+  if (queued && (hasBase(post) || post.aiStatus !== 'PROCESSING' || post.publishing)) return post;
+  if (isOriginal(post) || hasRealResults(post) || (snapshot && (!canGenerate(post) || +snapshot.updatedAt !== +post.updatedAt))) throw invalid('El reel cambió o ya está protegido', 409);
+  const processing = await prisma.reelPost.update({ where: { id: postId, updatedAt: post.updatedAt }, data: { aiStatus: 'PROCESSING', aiError: null } });
   try {
-    // El idioma lo manda el ajuste actual (no el que tenía el reel al subirse)
-    const lang = language || (await getSettings()).language;
+    const lang = language || post.language || (await getSettings()).language;
     const asset = post.assetId
       ? await prisma.asset.findUnique({ where: { id: post.assetId }, include: { tags: true, categories: true } })
       : null;
@@ -169,7 +174,7 @@ export async function processReelAi(postId, { notes, language, trendBrief = '', 
       : await generateWithoutRepeats(post, asset, { notes, language: lang, trendBrief });
 
     return await prisma.reelPost.update({
-      where: { id: postId },
+      where: { id: postId, updatedAt: processing.updatedAt },
       data: {
         subject: texts.subject || null,
         caption: texts.instagramCaption || null,
@@ -180,7 +185,7 @@ export async function processReelAi(postId, { notes, language, trendBrief = '', 
         title: texts.youtubeTitle || null,
         youtubeDescription: texts.youtubeDescription || null,
         youtubeVariants: await youtubeVariantsFor(asset, texts, lang, trendBrief),
-        facebookVariants: await facebookVariantsFor(asset, texts, lang, trendBrief, trendBriefAlt),
+        facebookVariants: await facebookVariantsFor(asset, texts, lang, trendBrief),
         instagramVariants: await instagramVariantsFor(asset, texts, lang, trendBrief),
         ...(await pinterestTextsFor(asset, { title: texts.youtubeTitle, description: texts.youtubeDescription }, trendBrief)),
         language: lang,
@@ -191,7 +196,7 @@ export async function processReelAi(postId, { notes, language, trendBrief = '', 
     });
   } catch (e) {
     console.error(`[REELS][AI] Reel ${postId}:`, e.message);
-    return prisma.reelPost.update({ where: { id: postId }, data: { aiStatus: 'ERROR', aiError: e.message } });
+    return prisma.reelPost.update({ where: { id: postId, updatedAt: processing.updatedAt }, data: { aiStatus: 'ERROR', aiError: e.message } });
   }
 }
 
@@ -222,16 +227,13 @@ async function youtubeVariantsFor(asset, texts, language, trendBrief = '') {
 }
 
 /** Caption distinto para cada Página de Facebook que no es la principal. */
-// trendBriefAlt (si viene) se usa solo en la última Página: es la única donde se permite el puente creativo
-// cuando ya hay una tendencia caliente de la saga (así no se repite el mismo enganche en todas las cuentas)
-async function facebookVariantsFor(asset, texts, language, trendBrief = '', trendBriefAlt = '') {
+async function facebookVariantsFor(asset, texts, language, trendBrief = '') {
   const pages = (await listFacebookPages().catch(() => [])).slice(1);
   if (!pages.length || isMockAi()) return null;
   const variants = {};
-  for (const [i, pg] of pages.entries()) {
+  for (const pg of pages) {
     try {
-      const brief = trendBriefAlt && i === pages.length - 1 ? trendBriefAlt : trendBrief;
-      variants[pg.id] = { caption: await generateFacebookVariant({ asset, language, base: texts.facebookCaption, avoid: Object.values(variants).map(v => v.caption), trendBrief: brief }) };
+      variants[pg.id] = { caption: await generateFacebookVariant({ asset, language, base: texts.facebookCaption, avoid: Object.values(variants).map(v => v.caption), trendBrief }) };
     } catch (e) {
       console.warn(`[REELS][AI] Variante de Facebook para ${pg.name}: ${e.message}`);
     }
@@ -285,8 +287,14 @@ export function enqueueAi(ids) {
   if (aiRunning) return;
   aiRunning = true;
   (async () => {
-    while (aiQueue.length) await processReelAi(aiQueue.shift());
-    aiRunning = false;
+    try {
+      while (aiQueue.length) {
+        const id = aiQueue.shift();
+        await processReelAi(id, { queued: true }).catch(error => console.warn('[REELS][AI]', id, error.message));
+      }
+    } finally {
+      aiRunning = false;
+    }
   })();
 }
 
@@ -301,7 +309,7 @@ export async function reelsMissingYoutubeVariants() {
     listInstagramAccounts().then(a => a.slice(1)).catch(() => []),
   ]);
   const posts = await prisma.reelPost.findMany({
-    where: { status: { not: 'PUBLISHED' }, aiGenerated: true },
+    where: { ...legacyOnly, status: { not: 'PUBLISHED' }, publishing: false, textMode: 'auto', aiGenerated: true },
     select: { id: true, platforms: true, youtubeChannels: true, youtubeVariants: true, facebookPages: true, facebookVariants: true, instagramAccounts: true, instagramVariants: true, pinterestTitle: true },
   });
   const obj = (v) => (v && typeof v === 'object' ? v : {});
@@ -335,7 +343,7 @@ export async function fillMissingYoutubeVariants() {
     for (const { id, missing, missingFb, missingIg, missingPin } of pending) {
       try {
         const post = await prisma.reelPost.findUnique({ where: { id } });
-        if (!post || post.status === 'PUBLISHED' || post.publishing) continue;
+        if (!post || !canGenerate(post) || post.publishing) continue;
         const asset = post.assetId ? await prisma.asset.findUnique({ where: { id: post.assetId } }) : null;
         const variants = { ...(post.youtubeVariants && typeof post.youtubeVariants === 'object' ? post.youtubeVariants : {}) };
         for (const channelId of missing) {
@@ -356,7 +364,7 @@ export async function fillMissingYoutubeVariants() {
           }) };
         }
         const pin = missingPin ? await pinterestTextsFor(asset, { title: post.title, description: post.youtubeDescription }) : {};
-        await prisma.reelPost.update({ where: { id }, data: { youtubeVariants: variants, facebookVariants: fbVariants, instagramVariants: igVariants, ...pin } });
+        await prisma.reelPost.update({ where: { id, updatedAt: post.updatedAt }, data: { youtubeVariants: variants, facebookVariants: fbVariants, instagramVariants: igVariants, ...pin } });
       } catch (e) {
         console.error(`[REELS][AI] Textos de canales extra del reel ${id}:`, e.message);
       }
@@ -374,62 +382,31 @@ let autoRunning = false;
 
 /** El reel está en modo automático y aún no tiene textos automáticos recientes para su hora de publicación. */
 export function needsAutoTexts(post, now = Date.now()) {
-  if (post.textMode !== 'auto' || post.status === 'PUBLISHED') return false;
+  if (!canGenerate(post)) return false;
   const target = post.scheduledAt ? new Date(post.scheduledAt).getTime() : now;
   return !post.autoTextsAt || Math.abs(target - new Date(post.autoTextsAt).getTime()) > AUTO_FRESH_MS;
 }
 
-/** Algún destino del reel ya se publicó de verdad (no se cambian los textos a mitad de una publicación). */
-const hasRealResults = (post) => Object.values(post.results && typeof post.results === 'object' ? post.results : {}).some(r => r?.id && !r.simulated);
-
-/**
- * Genera todos los textos del reel (todas las redes y cuentas) con el ángulo de tendencia del día. Si no hay tendencias
- * o la IA del ángulo falla, se generan igual sin tendencia. Devuelve el reel actualizado.
- */
 export async function generateAutoTexts(postId) {
   const post = await prisma.reelPost.findUnique({ where: { id: postId } });
-  if (!post) throw new Error('Reel no encontrado');
-  const lang = (await getSettings()).language;
-  const asset = post.assetId ? await prisma.asset.findUnique({ where: { id: post.assetId }, include: { tags: true, categories: true } }) : null;
-  let angle = null;
-  let topic = null;
-  if (asset && !isMockAi()) {
-    try {
-      // Tendencias generales del día + lo que pasa ahora en la saga/tema del propio modelo
-      const [trends, topicData] = await Promise.all([latestTrends(), topicTrends(asset).catch(() => null)]);
-      topic = topicData;
-      if (Object.keys(trends).length || topic?.news?.length || topic?.youtube?.length) {
-        angle = await pickTrendAngle({ asset, trends, topic, events: upcomingEvents(post.scheduledAt ? new Date(post.scheduledAt) : new Date()), language: lang });
-      }
-    } catch (e) {
-      console.warn(`[REELS][TRENDS] Reel ${postId}: sin ángulo de tendencia (${e.message})`);
-    }
-  }
-  // Con tendencia caliente de la saga, el puente (tendencia sin relación) solo se permite en una cuenta
-  const trendBrief = buildTrendBrief(angle, { allowBridge: !angle?.hot });
-  const trendBriefAlt = angle?.hot && angle?.bridge ? buildTrendBrief(angle, { allowBridge: true }) : '';
-  let updated = await processReelAi(postId, { language: lang, trendBrief, trendBriefAlt });
+  if (!post) throw invalid('Reel no encontrado', 404);
+  if (!canGenerate(post)) throw invalid('Textos manuales o publicados protegidos', 409);
+  const decision = await trendDecision(post, async () => {
+    if (!post.assetId || isMockAi()) return [];
+    const asset = await prisma.asset.findUnique({ where: { id: post.assetId }, include: { tags: true } });
+    if (!asset) return [];
+    const [trends, topic] = await Promise.all([latestTrends(), topicTrends(asset)]);
+    return directTerms(asset, trends, topic, upcomingEvents(post.scheduledAt ? new Date(post.scheduledAt) : new Date()));
+  });
+  const updated = decision.generate
+    ? await processReelAi(postId, { language: post.language, snapshot: post, trendBrief: buildTrendBrief(decision.terms) })
+    : post;
   if (!updated || updated.aiStatus === 'ERROR') throw new Error(updated?.aiError || 'No se pudieron generar los textos');
-  // El hashtag de la tendencia caliente va siempre primero (lo usan Instagram, TikTok, Mastodon y Tumblr)
-  if (angle?.hot) {
-    const tag = hotHashtag(angle.hot);
-    const current = Array.isArray(updated.hashtags) ? updated.hashtags : [];
-    const hashtags = [tag, ...current.filter(h => String(h).toLowerCase() !== tag.toLowerCase())].slice(0, 5);
-    updated = await prisma.reelPost.update({ where: { id: postId }, data: { hashtags } });
-  }
-  const trendInfo = angle ? {
-    term: angle.hot || angle.related[0] || angle.seasonal?.event || angle.bridge?.trend || null,
-    kind: angle.hot ? 'hot' : angle.related.length ? 'related' : angle.seasonal ? 'seasonal' : angle.bridge ? 'bridge' : null,
-    hot: angle.hot || null,
-    bridge: angle.bridge?.trend || null,
-    seasonal: angle.seasonal?.event || null,
-    related: angle.related,
-    hashtags: angle.hashtags,
-    // Qué se buscó del tema del modelo (para poder revisar de dónde salió la tendencia)
-    topic: topic ? { keywords: topic.keywords, news: topic.news.slice(0, 3), youtube: topic.youtube.slice(0, 3) } : null,
-    generatedAt: new Date().toISOString(),
-  } : { term: null, kind: null, generatedAt: new Date().toISOString() };
-  return prisma.reelPost.update({ where: { id: postId }, data: { autoTextsAt: new Date(), trendInfo } });
+  const trendInfo = {
+    term: decision.terms[0] || null, kind: decision.terms.length ? 'related' : null,
+    related: decision.terms, reason: decision.reason, generatedAt: new Date().toISOString(),
+  };
+  return prisma.reelPost.update({ where: { id: postId, updatedAt: updated.updatedAt }, data: { autoTextsAt: new Date(), trendInfo } });
 }
 
 /** Tarea del worker: reels automáticos que salen en las próximas 3 h y aún no tienen sus textos con tendencia. */
@@ -495,23 +472,22 @@ export function deadAssetSearchLink(post) {
 
 // ---------- Validación para publicar ----------
 export function missingFields(post) {
-  const platforms = Array.isArray(post.platforms) ? post.platforms : [];
+  const platforms = Array.isArray(post.platforms) ? post.platforms.filter(p => p !== 'tiktok') : [];
   const missing = [];
   if (!platforms.length) missing.push('plataforma');
+  if (isOriginal(post)) {
+    try { assertDestination(post); } catch (error) { missing.push(error.message); }
+    if (platforms.includes('youtube') && !post.youtubeDescription?.trim()) missing.push('descripción de YouTube');
+    if (platforms.includes('facebook') && !post.facebookCaption?.trim()) missing.push('texto de Facebook');
+    if (platforms.includes('pinterest') && (!post.pinterestTitle?.trim() || !post.pinterestDescription?.trim())) missing.push('texto de Pinterest');
+  }
   // Modo automático: los textos se generan solos antes de publicar, así que aún no se exigen
   if (needsAutoTexts(post)) {
-    const problem = platforms.includes('tiktok') ? tiktokOptionsProblem(post.tiktokOptions) : null;
-    if (problem) missing.push(problem);
     return missing;
   }
   if (platforms.includes('instagram') && !post.caption?.trim()) missing.push('caption de Instagram');
   if (platforms.includes('facebook') && !(post.facebookCaption || post.caption)?.trim()) missing.push('caption de Facebook');
   if (platforms.includes('youtube') && !post.title?.trim()) missing.push('título de YouTube');
-  if (platforms.includes('tiktok')) {
-    if (!(post.tiktokCaption || post.caption)?.trim()) missing.push('texto de TikTok');
-    const problem = tiktokOptionsProblem(post.tiktokOptions);
-    if (problem) missing.push(problem);
-  }
   // Threads usa el caption de Instagram (sin su pie) + el link del modelo
   if (platforms.includes('threads') && !post.caption?.trim()) missing.push('caption (se usa también en Threads)');
   // Bluesky igual que Threads, recortado a 300 caracteres
@@ -567,6 +543,7 @@ const publicVideoUrl = (videoPath) => `${PUBLIC_UPLOADS_BASE}/${String(videoPath
  */
 async function youtubeTargets(post) {
   const channels = await youtubeChannels().catch(() => []);
+  if (isOriginal(post)) return [originalTarget(post, channels.find(a => a.id === assertDestination(post).accountId))];
   if (!channels.length) return [];
   const chosen = Array.isArray(post.youtubeChannels) ? post.youtubeChannels : channels.map(c => c.id);
   const variants = post.youtubeVariants && typeof post.youtubeVariants === 'object' ? post.youtubeVariants : {};
@@ -595,6 +572,7 @@ async function youtubeTargets(post) {
  */
 async function facebookTargets(post) {
   const pages = await listFacebookPages().catch(() => []);
+  if (isOriginal(post)) return [originalTarget(post, pages.find(a => a.id === assertDestination(post).accountId))];
   if (!pages.length) return [];
   const chosen = Array.isArray(post.facebookPages) ? post.facebookPages : pages.map(p => p.id);
   const variants = post.facebookVariants && typeof post.facebookVariants === 'object' ? post.facebookVariants : {};
@@ -621,6 +599,7 @@ async function facebookTargets(post) {
  */
 async function instagramTargets(post) {
   const accounts = await listInstagramAccounts().catch(() => []);
+  if (isOriginal(post)) return [originalTarget(post, accounts.find(a => a.id === assertDestination(post).accountId))];
   if (!accounts.length) return [];
   const chosen = Array.isArray(post.instagramAccounts) ? post.instagramAccounts : accounts.map(a => a.id);
   const variants = post.instagramVariants && typeof post.instagramVariants === 'object' ? post.instagramVariants : {};
@@ -649,6 +628,7 @@ const deferredResult = (target, info) => ({ ...info, deferred: true, publishAt: 
 
 async function threadsTargets(post, options) {
   const accounts = await threadsAccounts();
+  if (isOriginal(post)) return [originalTarget(post, accounts.find(a => a.id === assertDestination(post).accountId))];
   const instagram = await listInstagramAccounts().catch(() => []);
   return buildThreadsTargets(accounts, post, instagram, options);
 }
@@ -658,7 +638,7 @@ async function threadsTargets(post, options) {
  * que los canales de YouTube, para que no salga idéntico en todas. Devuelve la ruta local y la URL pública.
  */
 async function accountVideo(post, target, label) {
-  const abs = await getChannelVariantVideo({
+  const abs = isOriginal(post) ? toAbsVideoPath(post.videoPath) : await getChannelVariantVideo({
     postId: post.id, originalAbsPath: toAbsVideoPath(post.videoPath), channelIndex: target.channelIndex || 0, channelTitle: label,
   });
   const rel = path.relative(path.resolve('uploads'), abs).split(path.sep).join('/');
@@ -673,7 +653,9 @@ async function publishToPlatform(platform, post, { now = false } = {}) {
     const info = { igUserId: target.igUserId, username: target.username };
     if (target.delayMin > 0 && !now) return deferredResult(target, info);
     const video = await accountVideo(post, target, `Instagram @${target.username}`);
-    const result = await publishInstagramReel({ igUserId: target.igUserId, videoUrl: video.url, caption: withHashtags(target.caption, post) });
+    const result = await publishInstagramReel({ igUserId: target.igUserId, videoUrl: video.url,
+      coverUrl: post.trendInfo?.plan?.cover ? publicVideoUrl(post.trendInfo.plan.cover) : undefined,
+      frameMs: post.trendInfo?.plan?.frameMs, caption: withHashtags(target.caption, post) });
     return { ...result, ...info };
   }
   if (platform === 'facebook' || platform.startsWith('facebook:')) {
@@ -696,11 +678,11 @@ async function publishToPlatform(platform, post, { now = false } = {}) {
     if (!target) throw new Error('Ese canal de YouTube ya no está conectado');
     const info = { channelId: target.channelId, channelTitle: target.channelTitle };
     if (target.delayMin > 0 && !now) return deferredResult(target, info);
-    const short = link ? await shortOrLong({ targetUrl: link, source: 'youtube_short', label: `Reel ${post.id} · ${target.channelTitle || 'YouTube'}`, refType: 'reel', refId: post.id }) : null;
+    const short = !isOriginal(post) && link ? await shortOrLong({ targetUrl: link, source: 'youtube_short', label: `Reel ${post.id} · ${target.channelTitle || 'YouTube'}`, refType: 'reel', refId: post.id }) : null;
     const description = [String(target.description || '').trim(), short].filter(Boolean).join(' ');
 
     const originalAbsPath = toAbsVideoPath(post.videoPath);
-    const videoAbsPath = await getChannelVariantVideo({
+    const videoAbsPath = isOriginal(post) ? originalAbsPath : await getChannelVariantVideo({
       postId: post.id,
       originalAbsPath,
       channelIndex: target.channelIndex || 0,
@@ -742,7 +724,7 @@ async function publishToPlatform(platform, post, { now = false } = {}) {
   }
   if (platform === 'pinterest') {
     // Sin textos propios (reels de antes): se generan ahora con la IA y se guardan
-    if (!post.pinterestTitle?.trim()) {
+    if (!post.pinterestTitle?.trim() && !isOriginal(post)) {
       const asset = post.assetId ? await prisma.asset.findUnique({ where: { id: post.assetId }, include: { tags: true, categories: true } }) : null;
       const pin = await pinterestTextsFor(asset, { title: post.title, description: post.youtubeDescription });
       if (pin.pinterestTitle) {
@@ -756,12 +738,10 @@ async function publishToPlatform(platform, post, { now = false } = {}) {
       ...pinterestTexts(post),
       link: pinterestLink(post),
       // Si Pinterest bloquea el enlace del modelo, el pin sale igual llevando a la portada
+      ...(post.trendInfo?.plan?.frameMs != null && { coverSeconds:post.trendInfo.plan.frameMs/1000 }),
       fallbackLink: 'https://stlgratis.com/en',
       assetId: post.assetId,
     });
-  }
-  if (platform === 'tiktok') {
-    return publishTiktokVideo({ videoAbsPath: toAbsVideoPath(post.videoPath), caption: withHashtags(post.tiktokCaption || post.caption, post), options: post.tiktokOptions });
   }
   throw new Error(`${platform}: publicación no disponible todavía`);
 }
@@ -774,6 +754,17 @@ export async function publishReel(post) {
   if (inFlight.has(post.id)) throw Object.assign(new Error('Este reel ya se está publicando'), { status: 409 });
   inFlight.add(post.id);
   try {
+    if (isOriginal(post)) {
+      // Conservar una sola reserva incluso con varios workers y una edición simultánea.
+      const claim = await prisma.reelPost.updateMany({
+        where: { id: post.id, updatedAt: post.updatedAt, approved: true, status: 'PENDING', publishing: false, scheduledAt: { lte: new Date() } },
+        data: { publishing: true },
+      });
+      if (claim.count !== 1) return null;
+      const plan = assertDestination(post);
+      if (!post.approved || !post.scheduledAt || +new Date(post.scheduledAt) > Date.now() || hasRealResults(post)) throw invalid('Original fuera de su turno aprobado', 409);
+      if (!(await connectedAccount(plan))) throw invalid('La cuenta prevista se desconectó o cambió', 409);
+    }
     // Modo automático sin textos recientes (p. ej. "Publicar ahora" o la IA falló antes): se generan ya.
     // Si falla, se usan los textos que tenga y, si no tiene, unos básicos, para no publicar vacío.
     if (needsAutoTexts(post) && !hasRealResults(post)) {
@@ -781,7 +772,10 @@ export async function publishReel(post) {
         post = await generateAutoTexts(post.id);
       } catch (e) {
         console.error(`[REELS][TRENDS] Reel ${post.id}: textos automáticos al publicar fallaron (${e.message})`);
-        const hadTexts = !!post.caption?.trim();
+        // Una edición concurrente tiene prioridad sobre el fallback del worker.
+        post = await prisma.reelPost.findUnique({ where: { id: post.id } });
+        if (!post || !canGenerate(post)) throw invalid('El estado cambió durante la preparación de textos', 409);
+        const hadTexts = hasBase(post);
         dispatchReelNotification({
           post,
           level: 'WARNING',
@@ -792,7 +786,7 @@ export async function publishReel(post) {
           const asset = post.assetId ? await prisma.asset.findUnique({ where: { id: post.assetId } }) : null;
           const basic = await mockReelTexts({ asset, language: post.language, originalName: post.originalName });
           post = await prisma.reelPost.update({
-            where: { id: post.id },
+            where: { id: post.id, updatedAt: post.updatedAt },
             data: { caption: basic.instagramCaption, facebookCaption: basic.facebookCaption, tiktokCaption: basic.instagramCaption, hashtags: basic.hashtags, title: basic.youtubeTitle, youtubeDescription: basic.youtubeDescription, aiStatus: 'READY' },
           });
         }
@@ -802,12 +796,13 @@ export async function publishReel(post) {
     if (post.assetId && post.link && !hasRealResults(post)) {
       const exists = await prisma.asset.findUnique({ where: { id: post.assetId }, select: { id: true } });
       if (!exists) {
+        if (isOriginal(post)) throw invalid('El modelo ya no está disponible', 409);
         const link = deadAssetSearchLink(post);
         console.warn(`[REELS] Reel ${post.id}: el asset #${post.assetId} ya no existe, se enlaza a la búsqueda (${link})`);
         post = await prisma.reelPost.update({ where: { id: post.id }, data: { link } });
       }
     }
-    const platforms = Array.isArray(post.platforms) ? post.platforms : [];
+    const platforms = Array.isArray(post.platforms) ? post.platforms.filter(p => p !== 'tiktok') : [];
 
     if (platforms.some(p => p === 'instagram' || p === 'facebook') && !metaConfigured()) {
       throw new Error('Faltan las credenciales de Meta (META_SYSTEM_USER_TOKEN, META_PAGE_ID, META_IG_USER_ID)');
@@ -866,7 +861,7 @@ export async function publishReel(post) {
     const pinterestOnly = allDone && !done('pinterest') && targets.includes('pinterest');
     const published = targets.filter(p => results[p]?.id && !results[p].simulated);
     // Bio de Instagram: stlgratis.com/v/hoy pasa a llevar al modelo de este reel en cuanto sale en Instagram
-    if (published.includes('instagram') && post.link) {
+    if (!isOriginal(post) && published.includes('instagram') && post.link) {
       await setFixedLink(BIO_CODE, {
         targetUrl: platformLink(post.link, 'instagram_bio', post.id), source: 'instagram_bio',
         label: `Bio de Instagram · reel ${post.id}`, refType: 'reel', refId: post.id,
@@ -901,6 +896,8 @@ export async function publishReel(post) {
       where: { id: post.id },
       data: {
         results, publishing: false, simulated: false, approved: true,
+        ...(allDone && post.trendInfo?.plan?.cover && post.trendInfo.plan.platform === 'youtube' &&
+          { trendInfo: { ...post.trendInfo, coverJob: { state:'pending', attempts:0, next:0 } } }),
         ...(allDone
           ? { status: 'PUBLISHED', publishedAt: post.publishedAt || firstAt || new Date(), errorMessage: pinterestOnly && errors.length ? errors.join(' | ') : null }
           : { status: 'FAILED', errorMessage: errors.join(' | ') }),
@@ -927,6 +924,7 @@ export async function publishExtraPlatform(postId, platform) {
   const post = await prisma.reelPost.findUnique({ where: { id: postId } });
   if (!post) throw Object.assign(new Error('Reel no encontrado'), { status: 404 });
   if (post.publishing || inFlight.has(post.id)) throw Object.assign(new Error('Este reel se está publicando ahora mismo'), { status: 409 });
+  if (isOriginal(post)) throw invalid('Importa el destino explícito del original', 409);
   if (platform !== 'threads' && post.results?.[platform]?.id && !post.results[platform].simulated) throw Object.assign(new Error(`Este reel ya está en ${PLATFORM_NAMES[platform]}`), { status: 400 });
   const missing = missingFields({ ...post, platforms: [platform] });
   if (missing.length) throw Object.assign(new Error(`Falta: ${missing.join(', ')}`), { status: 400 });
@@ -939,7 +937,7 @@ export async function publishExtraPlatform(postId, platform) {
       const missing = targets.filter(t => !results[t.key]?.id || results[t.key].simulated || results[t.key].failed);
       if (!missing.length) throw Object.assign(new Error('Este reel ya está en las cuentas de Threads elegidas'), { status: 400 });
       results._threadsTargets = targets.map(({ key, accountId, username, channelIndex }) => ({ key, accountId, username, channelIndex }));
-      const platforms = Array.isArray(post.platforms) ? post.platforms : [];
+      const platforms = Array.isArray(post.platforms) ? post.platforms.filter(p => p !== 'tiktok') : [];
       const data = () => ({ results, platforms: platforms.includes(platform) ? platforms : [...platforms, platform] });
       await prisma.reelPost.update({ where: { id: post.id }, data: data() });
       const errors = [];
@@ -1170,7 +1168,14 @@ export function startReelsWorker(intervalMs = 60000) {
       }
     })
     .catch(e => console.error('[REELS] Worker:', e.message));
+  let planning = false;
   workerTimer = setInterval(() => {
+    if (!planning) {
+      planning = true;
+      Promise.allSettled([reviewHybrid(prisma, latestTrends), runCovers(prisma, setShortCover)])
+        .then(reports => reports.forEach(r => { if (r.status === 'rejected') console.error('[REELS] Plan:', r.reason.message); }))
+        .finally(() => { planning = false; });
+    }
     publishDueReels().catch(e => console.error('[REELS] Worker:', e.message));
     runResultTasks();
     // Textos automáticos con tendencias de los reels que salen en las próximas 3 h
@@ -1185,6 +1190,7 @@ export function startReelsWorker(intervalMs = 60000) {
 export async function assignDay(postId, day) {
   const post = await prisma.reelPost.findUnique({ where: { id: postId } });
   if (!post) throw Object.assign(new Error('Reel no encontrado'), { status: 404 });
+  if (isOriginal(post)) return scheduleOriginal(prisma, post, day);
   if (post.status === 'PUBLISHED') throw Object.assign(new Error('Un reel publicado no se puede mover'), { status: 400 });
 
   if (!day) {
@@ -1196,9 +1202,11 @@ export async function assignDay(postId, day) {
   // Al moverlo entre días conserva su hora; si viene de la bandeja se le da una hora "humana"
   const time = post.scheduledAt ? timeOf(post.scheduledAt) : humanTime(defaultTime, timeSpread);
   const [y, m, d] = day.split('-').map(Number);
-  const occupant = await prisma.reelPost.findFirst({
+  const occupants = await prisma.reelPost.findMany({
     where: { id: { not: postId }, scheduledAt: { gte: new Date(y, m - 1, d), lt: new Date(y, m - 1, d + 1) } },
   });
+  if (occupants.some(isOriginal)) throw invalid('Ese día ya tiene originales por destino', 409);
+  const occupant = occupants[0];
   if (occupant?.status === 'PUBLISHED') throw Object.assign(new Error('Ese día ya tiene un reel publicado'), { status: 400 });
 
   return prisma.$transaction(async (tx) => {
@@ -1213,7 +1221,7 @@ export async function assignDay(postId, day) {
 
 /** Coloca los reels de la bandeja, uno por día, en los próximos días libres. */
 export async function autoFill() {
-  const tray = await prisma.reelPost.findMany({ where: { scheduledAt: null, status: { not: 'PUBLISHED' } }, orderBy: { createdAt: 'asc' } });
+  const tray = await prisma.reelPost.findMany({ where: { ...legacyOnly, scheduledAt: null, status: { not: 'PUBLISHED' } }, orderBy: { createdAt: 'asc' } });
   if (!tray.length) return { assigned: 0 };
   const { defaultTime, timeSpread } = await getSettings();
   const now = new Date();
@@ -1240,7 +1248,7 @@ export async function autoFill() {
 export async function reelsMissingPlatform(platform) {
   if (!PLATFORMS.includes(platform)) throw Object.assign(new Error('Red desconocida'), { status: 400 });
   const pending = await prisma.reelPost.findMany({
-    where: { status: { not: 'PUBLISHED' }, publishing: false },
+    where: { ...legacyOnly, status: { not: 'PUBLISHED' }, publishing: false },
     select: { id: true, platforms: true },
   });
   return pending.filter(p => !(Array.isArray(p.platforms) ? p.platforms : []).includes(platform));
@@ -1251,7 +1259,7 @@ export async function addPlatformToPending(platform) {
   const missing = await reelsMissingPlatform(platform);
   for (const post of missing) {
     if (inFlight.has(post.id)) continue;
-    const platforms = Array.isArray(post.platforms) ? post.platforms : [];
+    const platforms = Array.isArray(post.platforms) ? post.platforms.filter(p => p !== 'tiktok') : [];
     await prisma.reelPost.update({ where: { id: post.id }, data: { platforms: [...platforms, platform] } });
   }
   return { added: missing.filter(p => !inFlight.has(p.id)).length };
@@ -1281,6 +1289,7 @@ export async function deleteReel(postId) {
   await prisma.reelPost.delete({ where: { id: postId } });
   const stillUsed = await prisma.reelPost.count({ where: { videoPath: existing.videoPath } });
   if (!stillUsed) await fs.promises.rm(toAbsVideoPath(existing.videoPath), { force: true });
+  if (isOriginal(existing)) await removeCover(existing.trendInfo?.plan?.cover);
   await cleanVariants(postId);
 }
 

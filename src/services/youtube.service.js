@@ -287,4 +287,24 @@ export async function searchRecent({ q, days = 3, max = 10, regionCode = 'US' } 
   return (data.items || []).map(v => String(v.snippet?.title || '').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, '&')).filter(Boolean);
 }
 
+// Shorts: esperar a processingDetails.succeeded antes de enviar la portada.
+export async function setShortCover({ channelId, videoId, filename }) {
+  const account = (await loadAccounts()).find(a => a.id === channelId);
+  if (!account) return 'failed';
+  const headers = { Authorization: 'Bearer ' + await accessToken(account) };
+  const query = new URLSearchParams({ part:'processingDetails,snippet', id:videoId });
+  const status = await fetch('https://www.googleapis.com/youtube/v3/videos?' + query, { headers, signal:AbortSignal.timeout(15000) });
+  if (!status.ok) throw Object.assign(new Error('Consulta de procesamiento fallida'), { status:status.status });
+  const item = (await status.json()).items?.[0];
+  if (!item) return 'pending';
+  if (item.snippet?.channelId !== channelId) return 'failed';
+  const state = item.processingDetails?.processingStatus;
+  if (state !== 'succeeded') return ['terminated','failed'].includes(state) ? 'failed' : 'pending';
+  const url = 'https://youtube.googleapis.com/upload/youtube/v3/thumbnails/set?uploadType=media&videoId=' + encodeURIComponent(videoId);
+  const response = await fetch(url, { method:'POST', headers:{ ...headers, 'Content-Type':'image/jpeg' },
+    body:await fs.promises.readFile(filename), signal:AbortSignal.timeout(30000) });
+  if (!response.ok) throw Object.assign(new Error('Miniatura rechazada'), { status:response.status });
+  return 'done';
+}
+
 export default { youtubeConfigured, getAuthUrl, handleCallback, connectionStatus, listChannels, disconnect, uploadShort, uploadHorizontalVideo, videoStats, mostPopular, searchRecent };

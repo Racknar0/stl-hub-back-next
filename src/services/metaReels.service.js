@@ -80,10 +80,11 @@ export async function listInstagramAccounts(opts) {
 }
 
 /** Instagram Reel: contenedor → esperar a que Instagram procese el video → publicar. */
-export async function publishInstagramReel({ igUserId, videoUrl, caption }) {
+export async function publishInstagramReel({ igUserId, videoUrl, caption, coverUrl, frameMs }) {
   const igUser = igUserId || process.env.META_IG_USER_ID;
   const container = await graph('POST', `${igUser}/media`, {
     media_type: 'REELS', video_url: videoUrl, caption, share_to_feed: 'true',
+    ...(coverUrl ? { cover_url:coverUrl } : frameMs != null ? { thumb_offset:String(frameMs) } : {}),
   });
 
   // Instagram procesa el video en sus servidores: se consulta el estado hasta ~5 min
