@@ -4,7 +4,7 @@
 // slug de cada asset; en MySQL eso tarda unos 6 s por consulta (el conteo del sitemap). Aquí la
 // misma comparación se hace una vez en Node y el resultado se reutiliza unos minutos.
 import { PrismaClient } from '@prisma/client';
-import { NSFW_KEYWORDS, buildNsfwWhere } from '../middlewares/nsfwFilter.js';
+import { NSFW_KEYWORDS, buildNsfwWhere, hasReviewedBustTitle } from '../middlewares/nsfwFilter.js';
 
 const prisma = new PrismaClient();
 
@@ -47,7 +47,7 @@ export function computeNsfwIndex({ assets, assetIdsWithNsfwLinks }) {
             continue;
         }
         if (a.id > maxId) maxId = a.id;
-        if (matchesNsfwKeyword(a.title) || matchesNsfwKeyword(a.slug)) blocked.add(a.id);
+        if (!hasReviewedBustTitle(a) && (matchesNsfwKeyword(a.title) || matchesNsfwKeyword(a.slug))) blocked.add(a.id);
     }
     for (const id of assetIdsWithNsfwLinks) {
         if (id <= maxId) blocked.add(id);

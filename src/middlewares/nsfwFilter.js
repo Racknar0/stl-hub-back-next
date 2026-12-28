@@ -67,12 +67,13 @@ export function buildNsfwWhere(req) {
       { categories: { none: { OR: kwSlugFilters } } },
       { tags:       { none: { OR: kwTagFilters  } } },
       {
-        NOT: {
-          OR: [
+        OR: [
+          { ...REVIEWED_BUST },
+          { NOT: { OR: [
             ...NSFW_KEYWORDS.map(kw => ({ title: { contains: kw } })),
             ...NSFW_KEYWORDS.map(kw => ({ slug:  { contains: kw } }))
-          ]
-        }
+          ] } }
+        ]
       }
     ],
   }
@@ -108,6 +109,17 @@ export function buildNsfwTagWhere(req) {
   }
 }
 
+// «Espada» describe el accesorio de este busto revisado. No eximir tags ni categorías.
+const REVIEWED_BUST = Object.freeze({
+  id: 37759,
+  title: 'STL - Busto de Gladiador con Espada',
+  slug: 'stl---busto-de-gladiador-con-espada',
+})
+
+export function hasReviewedBustTitle(asset) {
+  return asset.id === REVIEWED_BUST.id && asset.title === REVIEWED_BUST.title && asset.slug === REVIEWED_BUST.slug
+}
+
 /**
  * Verifica si un asset (con sus relaciones cargadas) es NSFW.
  * Espera que el asset tenga { categories: [{ slug }], tags: [{ slug }] }
@@ -118,7 +130,7 @@ export function isAssetNSFW(asset) {
   const slug = String(asset.slug || '').toLowerCase()
   const matchesKeyword = (str) => NSFW_KEYWORDS.some(kw => str.includes(kw))
 
-  if (matchesKeyword(title) || matchesKeyword(slug)) return true
+  if (!hasReviewedBustTitle(asset) && (matchesKeyword(title) || matchesKeyword(slug))) return true
 
   const check = (arr) => {
     if (!Array.isArray(arr)) return false
