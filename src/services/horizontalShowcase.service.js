@@ -565,7 +565,7 @@ export async function getHorizontalHistory() {
 }
 
 // Diagnóstico local o en el VPS. No crea registros, enlaces, marcas de turno ni llamadas de publicación.
-export async function rehearse({render=false,covers=false,personalize=false}={}) {
+export async function rehearse({render=false,covers=false,personalize=false,cachedOnly=false,review}={}) {
   const day=bogotaDay();
   const stock=await inventory(day);
   const plans=[];
@@ -579,7 +579,8 @@ export async function rehearse({render=false,covers=false,personalize=false}={})
       await fs.promises.mkdir(dir,{recursive:true,mode:0o700});
       const outputPath=path.join(dir,channelName+'.jpg');
       info.preview=await renderThumbnail(plan.models,{channel:plan.channel,language:plan.language,seed:plan.seed,
-        day,outputPath,hybrid:true,prepare:true,personalize,logoPath:getLogoAbsPath()});
+        day,outputPath,hybrid:true,prepare:true,personalize,logoPath:getLogoAbsPath(),cachedOnly,
+        review:review?.channel===plan.channel ? review : undefined});
       await fs.promises.chmod(outputPath,0o600);
     }
     if (render && !plans.length) {

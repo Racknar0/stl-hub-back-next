@@ -25,6 +25,8 @@ test('titular individual, verificación ciega y reuso limitado al mismo montaje'
     return {data:await sharp({create:{width:1200,height:800,channels:3,background:'white'}}).jpeg().toBuffer()};
   };
   const deps={dir,ask,draw};
+  assert.equal(await heroHeadline({...params,cachedOnly:true},deps),null);
+  assert.equal(calls,0);
   assert.equal((await heroHeadline(params,deps)).cached,false);
   assert.equal((await heroHeadline(params,deps)).cached,true);
   assert.equal(calls,2);
@@ -32,4 +34,11 @@ test('titular individual, verificación ciega y reuso limitado al mismo montaje'
   await assert.rejects(heroHeadline({...params,day:'2026-12-29'},deps),/UNREADABLE/);
   assert.equal(calls,4);
   assert.equal((await fs.readdir(dir)).length,1);
+  const reviewed={...params,day:'2026-12-29',preview:true,cachedOnly:true,review:{assetId:12,phrase:'DRAGÓN ROJO',hash:'bad'}};
+  const proof=await draw('DRAGÓN ROJO');
+  await fs.writeFile(path.join(dir,'Ozaru_art-proof.jpg'),proof.data);
+  await assert.rejects(heroHeadline(reviewed,deps),/PROOF_CHANGED/);
+  reviewed.review.hash=(await import('node:crypto')).createHash('sha256').update(proof.data).digest('hex');
+  assert.equal((await heroHeadline(reviewed,deps)).phrase,'DRAGÓN ROJO');
+  assert.equal(calls,4);
 });

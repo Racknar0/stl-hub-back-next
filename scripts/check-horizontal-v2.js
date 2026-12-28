@@ -6,7 +6,13 @@ import { rehearse, prisma } from '../src/services/horizontalShowcase.service.js'
 try {
   const render=process.argv.includes('--render');
   // --covers permite una llamada de pago por canal solo cuando falta su fondo privado.
-  const check=await rehearse({render,covers:process.argv.includes('--covers'),personalize:process.argv.includes('--personalize')});
+  const index=process.argv.indexOf('--review');
+  const [channel,assetId,hash,phrase]=process.argv.slice(index+1);
+  const cachedOnly=index>=0 || process.argv.includes('--cached-only');
+  const check=await rehearse({render,covers:cachedOnly || process.argv.includes('--covers'),
+    personalize:cachedOnly || process.argv.includes('--personalize'),cachedOnly,
+    review:index>=0 ? {channel,assetId:Number(assetId),hash,phrase} : undefined});
+  if(index>=0) assert.equal(check.plans.find(plan=>plan.channelName===channel)?.preview?.headline,phrase);
   console.log(JSON.stringify(check));
   const ids=check.plans.flatMap(plan=>plan.assets);
   assert.equal(ids.length,new Set(ids).size,'Figuras repetidas');

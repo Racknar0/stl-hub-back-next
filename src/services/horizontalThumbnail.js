@@ -189,7 +189,7 @@ async function composeHybrid(theme, scene, models, count, language, seed, logoPa
   const variant = placement.endsWith('wide') ? 1 : 0;
   const banner = placement === 'top' || placement === 'bottom';
   const bottom = placement === 'bottom';
-  const x = flipped ? 793 : 50;
+  const x = flipped ? 812 : 54;
   const y = [0,-26,24][variant];
   const photo = sharp(scene.data);
   if (flipped) photo.flop();
@@ -215,7 +215,7 @@ async function composeHybrid(theme, scene, models, count, language, seed, logoPa
   }
   const titleY = bottom ? 533 : 6;
   if (art) {
-    const [cx,cy,w,h] = banner ? [633,titleY+86,740,163] : [x+207,340+y,454,320];
+    const [cx,cy,w,h] = banner ? [633,titleY+86,714,158] : [x+207,340+y,414,308];
     const {data,info} = await sharp(art).resize(w,h,{fit:'inside'}).png().toBuffer({resolveWithObject:true});
     layers.push({input:data,left:cx-Math.floor(info.width/2),top:cy-Math.floor(info.height/2),blend:'screen'});
   } else if (banner) {
@@ -248,7 +248,7 @@ async function composeHybrid(theme, scene, models, count, language, seed, logoPa
 }
 
 export async function renderThumbnail(models, { channel, language, seed, day, outputPath, logoPath, hybrid=false, prepare=false, personalize=false,
-  getScene=sceneFor, getLetters=letterSheet }) {
+  getScene=sceneFor, getLetters=letterSheet, review, cachedOnly=false }) {
   const theme = design(channel, seed);
   if (!['es', 'en'].includes(language)) throw new Error('Idioma de miniatura inválido');
   if (!path.isAbsolute(outputPath) || !/\.jpe?g$/i.test(outputPath)) throw new Error('Se requiere una ruta absoluta JPG');
@@ -261,7 +261,7 @@ export async function renderThumbnail(models, { channel, language, seed, day, ou
   let reason;
   if (hybrid) {
     try {
-      const scene = await getScene(theme.style.theme, {prepare});
+      const scene = await getScene(theme.style.theme, {prepare:prepare && !cachedOnly});
       const placement = hybridPlacement(channel, day || new Date(seed%6 * 86400000).toISOString().slice(0,10));
       let art;
       if (personalize && day) {
@@ -269,7 +269,7 @@ export async function renderThumbnail(models, { channel, language, seed, day, ou
           const shot = await frame(selection[0].videoPath,240,390,selection[0].durationSec);
           const rgb = await sharp(shot).resize(3,3).removeAlpha().raw().toBuffer();
           const palette = rgb.toString('hex').match(/.{6}/g);
-          art = await heroHeadline({hero:selection[0],language,channel,day,placement,seed,palette,preview:prepare});
+          art = await heroHeadline({hero:selection[0],language,channel,day,placement,seed,palette,preview:prepare,review,cachedOnly});
         } catch (err) {
           const code=err.sceneCode || (err.publicError || ['UNREADABLE','BRIEF','SCALE'].includes(err.message) ? err.message : 'ART');
           console.warn('[HORIZONTAL] Se usa el titular de reserva para',channel,day,code);
