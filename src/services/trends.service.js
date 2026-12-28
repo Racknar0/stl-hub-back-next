@@ -4,7 +4,7 @@
 // - Calendario: fechas conocidas de antemano (Black Friday, Navidad, Halloween…), calculadas en código.
 // - Ángulo: la IA decide, para un modelo concreto, qué tendencias encajan de verdad y escribe un "puente" creativo
 //   con la tendencia más fuerte del día, que solo se usa como frase de enganche (nunca en títulos ni hashtags).
-import { GoogleGenAI } from '@google/genai';
+import { aiClient, available, shapes } from './aiProvider.service.js';
 import { PrismaClient } from '@prisma/client';
 import pinterestService from './pinterest.service.js';
 import { mostPopular, searchRecent } from './youtube.service.js';
@@ -202,8 +202,8 @@ async function newsAbout(keyword) {
 /** Palabras clave de búsqueda del modelo (saga, juego, temática o uso), con la IA. */
 export async function topicKeywords(asset) {
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (!apiKey || !asset) return [];
-  const ai = new GoogleGenAI({ apiKey });
+  if (!available('reels', apiKey) || !asset) return [];
+  const ai = aiClient('reels', { apiKey }, shapes.keywords);
   const prompt = [
     'Give 1 to 3 short web search keywords (in English) for the franchise, game, universe or theme of this 3D printable model, from most to least specific.',
     'Use the franchise/universe name, not the character alone (e.g. Thrall -> "World of Warcraft", "Blizzard"; Psylocke -> "X-Men", "Marvel"; a treasure chest -> "Dungeons & Dragons", "treasure chest"; a planter -> "indoor plants").',

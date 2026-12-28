@@ -1,5 +1,5 @@
 import { PrismaClient } from '@prisma/client';
-import { GoogleGenAI } from '@google/genai';
+import { aiClient, available, shapes } from './aiProvider.service.js';
 import pinterestService from './pinterest.service.js';
 import qdrantMultimodalService from './qdrantMultimodal.service.js';
 import { findForbiddenKeyword } from '../utils/pinterestForbiddenWords.js';
@@ -18,8 +18,8 @@ let cache = null;
 // Una sola llamada a Gemini por día gracias a la caché.
 async function getPrintableTrendKeywords(pinterestTrends) {
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (!apiKey) throw new Error('GEMINI_API_KEY not configured');
-  const ai = new GoogleGenAI({ apiKey });
+  if (!available('pinterest', apiKey)) throw new Error('GEMINI_API_KEY not configured');
+  const ai = aiClient('pinterest', { apiKey }, shapes.trends);
   const today = new Date().toISOString().slice(0, 10);
   const base = `Today is ${today}. You work for a site of 3D printable STL files (figures, busts, anime, movies, games, home decor, cosplay, toys, gadgets).`;
   const prompt = pinterestTrends.length > 0

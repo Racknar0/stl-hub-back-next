@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { aiClient, available } from './aiProvider.service.js';
 
 const defaultModel = 'gemini-3.5-flash-lite';
 const dailyDefaults = { conversation: 500, embedding: 500 };
@@ -50,10 +50,10 @@ function compact(value, max) {
 
 export async function getGeminiChatDecision({ message, locale, history, previousSearch }) {
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (!apiKey || activeRequests >= maxConcurrent || !reserveSupportChatWork('conversation')) return null;
+  if (!available('support', apiKey) || activeRequests >= maxConcurrent || !reserveSupportChatWork('conversation')) return null;
   activeRequests += 1;
   try {
-    const ai = new GoogleGenAI({ apiKey });
+    const ai = aiClient('support', { apiKey });
     const response = await ai.models.generateContent({
       model: process.env.SUPPORT_CHAT_GEMINI_MODEL || defaultModel,
       contents: JSON.stringify({
@@ -78,7 +78,7 @@ export async function getGeminiChatDecision({ message, locale, history, previous
     const decision = JSON.parse(response.text ?? 'null');
     return intents.includes(decision?.intent) ? decision : null;
   } catch (error) {
-    console.warn('[Lía] Gemini no disponible:', error.status ?? error.name);
+    console.warn('[Lía] Proveedor no disponible:', error.status ?? error.name);
     return null;
   } finally {
     activeRequests -= 1;

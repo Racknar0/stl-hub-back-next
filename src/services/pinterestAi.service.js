@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { aiClient, available, shapes } from './aiProvider.service.js';
 import { FORBIDDEN_KEYWORDS, sanitizePinVariation } from '../utils/pinterestForbiddenWords.js';
 
 // Niveles de la revisión de imagen y cuándo se descarta (criterio acordado para Pinterest):
@@ -121,9 +121,9 @@ function buildPrompt({ title, description, tags, category, count, trendKeyword, 
  */
 export async function generatePinVariations({ title, description, tags, category, imageParts = [], count = 1, trendKeyword, reviewImage = false }) {
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (!apiKey) throw new Error('GEMINI_API_KEY not configured');
-  const ai = new GoogleGenAI({ apiKey });
+  if (!available('pinterest', apiKey)) throw new Error('GEMINI_API_KEY not configured');
   const n = reviewImage ? 1 : Math.min(Math.max(1, parseInt(count) || 1), 15);
+  const ai = aiClient('pinterest', { apiKey }, shapes.pins(n, reviewImage));
 
   const response = await ai.models.generateContent({
     model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',

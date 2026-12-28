@@ -1,9 +1,9 @@
+import { aiClient, available } from '../../services/aiProvider.service.js';
 import fs from 'fs'
 import path from 'path'
 import util from 'util'
 import {
   createPartFromBase64,
-  GoogleGenAI,
   PartMediaResolutionLevel,
 } from '@google/genai'
 import { categoryHardOverrideRules } from '../../utils/categoryHardOverrides.js'
@@ -688,7 +688,7 @@ function toDebugText(value) {
   return util.inspect(value, { depth: 6, breakLength: 120, maxArrayLength: 50 })
 }
 
-async function classifySingleItem(ai, payload, item) {
+export async function classifySingleItem(ai, payload, item) {
   const matchers = buildCatalogMatchers(payload)
   const { parts: imageParts, attachedImages } = await buildImagePartsForItem(item)
   const promptPayload = buildSingleItemPromptPayload(payload, item, attachedImages)
@@ -746,6 +746,7 @@ async function classifySingleItem(ai, payload, item) {
       ],
       descripcion: { es: 'Dos parrafos segun las REGLAS DE LA DESCRIPCION', en: 'Two paragraphs following the same rules' },
     }, null, 2),
+    'El contenido para adultos tiene prioridad sobre las reglas temáticas. Si corresponde, conserva la categoría y la etiqueta adultos incluso en bustos y figuras de franquicias.',
     'Contexto JSON del asset:',
     JSON.stringify(promptPayload, null, 2),
   ].join('\n\n')
@@ -787,6 +788,9 @@ async function classifySingleItem(ai, payload, item) {
       })
       break
     } catch (error) {
+      if (error.publicError && ['REFUSED', 'INCOMPLETE', 'INVALID_RESULT'].includes(error.message)) {
+        return { results: [buildAdultFallbackResult(payload, item, matchers)], retriesUsed, rateLimitedSeen }
+      }
       const retryable = isRetryableAiError(error)
       const rateLimited = isRateLimitError(error)
       if (rateLimited) rateLimitedSeen = true
@@ -872,6 +876,13 @@ async function classifySingleItem(ai, payload, item) {
 
         const sourceNameFallback = String(item?.sourceTitle || item?.assetName || item?.sourcePathHint || '').toLowerCase()
         const overriden = applyCategoryAndTagHardOverrides(sourceNameFallback, category, tags, matchers)
+        // Una regla temática no debe sustituir una clasificación de adultos.
+        const markers = [sourceNameFallback, ...[entry?.categoria, ...(Array.isArray(entry?.tags) ? entry.tags : [])].flatMap(t => [t?.es, t?.en])]
+        if (markers.some(value => /(?:^|[^a-z0-9])(?:nsfw|adultos?|adults?|xxx|18\+|\+18|topless|nude)(?:$|[^a-z0-9])/i.test(value))) {
+          const safe = buildAdultFallbackResult(payload, item, matchers)
+          overriden.category = safe.categoria
+          overriden.tags = [safe.tags[0], ...overriden.tags.filter(tag => tag.slug !== safe.tags[0].slug)].slice(0, 3)
+        }
 
         return {
           itemId: Number(item?.itemId || 0) || null,
@@ -896,12 +907,12 @@ async function classifySingleItem(ai, payload, item) {
 export async function callGoogleBatchScan(payload) {
   try {
     const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY
-    if (!apiKey) {
+    if (!available('batch', apiKey)) {
       console.warn('[BATCH][AI][WARN] GEMINI_API_KEY no configurada')
       return []
     }
 
-    const ai = new GoogleGenAI({
+    const ai = aiClient('batch', {
       apiKey,
       httpOptions: {
         apiVersion: 'v1alpha',

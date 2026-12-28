@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import sharp from 'sharp';
 import { PrismaClient } from '@prisma/client';
-import { GoogleGenAI } from '@google/genai';
+import { aiClient, available, shapes } from './aiProvider.service.js';
 import pinterestService from './pinterest.service.js';
 import pinterestPublisherService from './pinterestPublisher.service.js';
 import { getTrendSuggestions, matchAssetsForKeyword } from './pinterestTrends.service.js';
@@ -160,8 +160,8 @@ async function getSeasonKeywords() {
   if (cached?.weekKey === weekKey && Array.isArray(cached.keywords)) return cached.keywords;
 
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (!apiKey) return [];
-  const ai = new GoogleGenAI({ apiKey });
+  if (!available('pinterest', apiKey)) return [];
+  const ai = aiClient('pinterest', { apiKey }, shapes.keywords);
   const prompt = [
     `Today is ${dayKey(now)}. You work for a site of 3D printable STL files (figures, busts, anime, movies, games, home decor, cosplay, toys, gadgets).`,
     'List 6 English search keywords for holidays, seasons or events happening in the NEXT 30 to 60 days (not the ones ending this week) that match 3D printable models people search on Pinterest.',

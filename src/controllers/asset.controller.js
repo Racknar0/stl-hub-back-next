@@ -1,3 +1,4 @@
+import { aiClient, available } from '../services/aiProvider.service.js';
 import { assetSizeFilter } from '../utils/assetSizeFilter.js';
 import { PrismaClient } from '@prisma/client';
 import { transporter } from './nodeMailerController.js';
@@ -11,7 +12,7 @@ import { withMegaLock } from '../utils/megaQueue.js';
 import { checkMegaLinkAlive } from '../utils/megaCheckFiles/megaLinkChecker.js';
 import { maybeCheckMegaOnVisit } from '../utils/megaCheckFiles/visitTriggeredMegaCheck.js';
 import { applyMegaProxy, listMegaProxies, getStickyProxyForAccount } from '../utils/megaProxy.js';
-import { createPartFromBase64, GoogleGenAI, PartMediaResolutionLevel } from '@google/genai';
+import { createPartFromBase64, PartMediaResolutionLevel } from '@google/genai';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
 import { buildFastNsfwWhere, buildPublishedSafeWhere } from '../services/nsfwPublishedIndex.service.js';
 import { parseSizeToMB, parseStorageFromDfText } from '../utils/megaDfParser.js';
@@ -363,8 +364,8 @@ function buildAssetMetaInput(asset) {
 /** Obtener instancia del cliente Gemini AI (singleton). */
 function getGeminiClient() {
     const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-    if (!apiKey) return null;
-    return new GoogleGenAI({
+    if (!available('assets', apiKey)) return null;
+    return aiClient('assets', {
         apiKey,
         httpOptions: {
             apiVersion: 'v1alpha',

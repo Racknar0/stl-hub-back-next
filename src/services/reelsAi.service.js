@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { aiClient, available, shapes } from './aiProvider.service.js';
 
 const LANG_NAMES = { es: 'Spanish', en: 'English' };
 
@@ -70,7 +70,7 @@ function buildPrompt({ asset, notes, language, withImages, recentBodies = [], tr
 }
 
 // Modo simulado (por defecto): textos fijos de ejemplo, sin llamar a Gemini. Con REELS_AI_MODE=gemini se usa la IA real.
-export const isMockAi = () => process.env.REELS_AI_MODE !== 'gemini';
+export const isMockAi = () => process.env.REELS_AI_MODE !== 'gemini' && !available('reels', null);
 
 function subjectFrom({ asset, notes, originalName }) {
   if (asset) return asset.titleEn || asset.title;
@@ -103,8 +103,8 @@ export async function mockReelTexts({ asset, notes, language = 'es', originalNam
  */
 export async function generateReelTexts({ asset, imageParts = [], notes, language = 'es', recentBodies = [], trendBrief = '' }) {
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (!apiKey) throw new Error('GEMINI_API_KEY not configured');
-  const ai = new GoogleGenAI({ apiKey });
+  if (!available('reels', apiKey)) throw new Error('GEMINI_API_KEY not configured');
+  const ai = aiClient('reels', { apiKey }, shapes.reel);
 
   const ask = () => ai.models.generateContent({
     model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
@@ -147,8 +147,8 @@ export async function generateReelTexts({ asset, imageParts = [], notes, languag
  */
 export async function generateYoutubeVariant({ asset, language = 'es', base, avoid = [], trendBrief = '' }) {
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (!apiKey) throw new Error('GEMINI_API_KEY not configured');
-  const ai = new GoogleGenAI({ apiKey });
+  if (!available('reels', apiKey)) throw new Error('GEMINI_API_KEY not configured');
+  const ai = aiClient('reels', { apiKey }, shapes.title);
   const lang = LANG_NAMES[language] || 'Spanish';
   const prompt = [
     `Write a NEW YouTube Shorts title and description in ${lang} for a short video of this 3D printable STL model: "${asset?.titleEn || asset?.title || base?.title || ''}".`,
@@ -181,8 +181,8 @@ export async function generateYoutubeVariant({ asset, language = 'es', base, avo
  */
 export async function generateFacebookVariant({ asset, language = 'es', base, avoid = [], trendBrief = '' }) {
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (!apiKey) throw new Error('GEMINI_API_KEY not configured');
-  const ai = new GoogleGenAI({ apiKey });
+  if (!available('reels', apiKey)) throw new Error('GEMINI_API_KEY not configured');
+  const ai = aiClient('reels', { apiKey }, shapes.body);
   const lang = LANG_NAMES[language] || 'Spanish';
   const prompt = [
     `Write a NEW one-line Facebook Reel description in ${lang} (max 120 characters, 1-2 emojis) for a short video of this 3D printable STL model: "${asset?.titleEn || asset?.title || ''}".`,
@@ -216,8 +216,8 @@ export async function generateFacebookVariant({ asset, language = 'es', base, av
  */
 export async function generateInstagramVariant({ asset, language = 'es', base, avoid = [], trendBrief = '' }) {
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (!apiKey) throw new Error('GEMINI_API_KEY not configured');
-  const ai = new GoogleGenAI({ apiKey });
+  if (!available('reels', apiKey)) throw new Error('GEMINI_API_KEY not configured');
+  const ai = aiClient('reels', { apiKey }, shapes.body);
   const lang = LANG_NAMES[language] || 'Spanish';
   const prompt = [
     `Write a NEW Instagram Reel description in ${lang} for a short video of this 3D printable STL model: "${asset?.titleEn || asset?.title || ''}".`,
@@ -259,8 +259,8 @@ export async function generatePinterestTexts({ asset, base = {}, trendBrief = ''
     };
   }
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (!apiKey) throw new Error('GEMINI_API_KEY not configured');
-  const ai = new GoogleGenAI({ apiKey });
+  if (!available('reels', apiKey)) throw new Error('GEMINI_API_KEY not configured');
+  const ai = aiClient('reels', { apiKey }, shapes.title);
   const categories = (asset?.categories || []).map(c => c.nameEn || c.name).filter(Boolean).join(', ');
   const tags = (asset?.tags || []).map(t => t.nameEn || t.name).filter(Boolean).slice(0, 12).join(', ');
   const prompt = [

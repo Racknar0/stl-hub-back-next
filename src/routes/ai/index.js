@@ -4,8 +4,11 @@ import { getVectorSyncStatus, syncMissingVectors } from '../../controllers/ai.co
 import { getMultimodalVectorSyncStatus, syncMissingMultimodalVectors, searchByImageHandler, searchByLocalImageHandler, getVisualSimilarGroupsBatch } from '../../controllers/aiMultimodal.controller.js';
 import { optionalAuth } from '../../middlewares/nsfwFilter.js';
 import { requireAuth, requireAdmin } from '../../middlewares/auth.js';
+import { readProviders, writeProviders } from '../../controllers/aiProviders.controller.js';
 
 const router = express.Router();
+router.get('/providers', requireAuth, requireAdmin, readProviders);
+router.post('/providers', requireAuth, requireAdmin, writeProviders);
 const uploadMemory = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
 router.get('/sync-status', requireAuth, requireAdmin, getVectorSyncStatus);

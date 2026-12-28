@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
-import { GoogleGenAI } from '@google/genai';
+import { aiClient, available } from './aiProvider.service.js';
 import { createRoom, listHistory, listRooms, publicRoom, readHistory, readRoom, RoomError, saveCaption, writeRoom } from './liveTranslateStore.js';
 
 export { listHistory, listRooms, readHistory, RoomError };
@@ -246,8 +246,9 @@ function rememberClip(slot, clipId) {
 
 async function runTranslation(slug, { live, token, participant }, kind, input, { clipId, continuation } = {}) {
   if (live.participants.size < 2) throw new RoomError(409, 'WAITING_FOR_PARTNER');
+  const isText = kind === 'text';
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (!apiKey) throw new RoomError(503, 'TRANSLATION_UNAVAILABLE');
+  if (!(isText ? available('translation', apiKey) : apiKey)) throw new RoomError(503, 'TRANSLATION_UNAVAILABLE');
 
   const slot = participant[kind];
   const now = Date.now();
@@ -256,7 +257,6 @@ async function runTranslation(slug, { live, token, participant }, kind, input, {
   slot.request = request;
   slot.lastRequest = now;
 
-  const isText = kind === 'text';
   const source = participant.language;
   const target = source === 'es' ? 'en' : 'es';
   const partnerToken = [...live.participants.keys()].find((other) => other !== token);
@@ -266,7 +266,7 @@ async function runTranslation(slug, { live, token, participant }, kind, input, {
     const message = isText ? prepareMessage(input) : null;
     let result = { translation: [] };
     if (!message || message.fragments.length) {
-      const ai = new GoogleGenAI({ apiKey });
+      const ai = aiClient(isText ? 'translation' : 'audio', { apiKey });
       const audioParts = isText ? null : [{ inlineData: { mimeType: 'audio/wav', data: input } }];
       if (!isText && slot.previous?.partnerToken === partnerToken) {
         audioParts.unshift({ text: `Previous words from the same speaker, context only: ${JSON.stringify(slot.previous.original)}` });
