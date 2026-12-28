@@ -77,10 +77,12 @@ async function frame(model, index, count, theme, lang, file) {
   await sharp(art).composite([{input:title.data, left:76, top:964-title.info.height}]).png().toFile(file);
 }
 
-async function segment(source, layer, out) {
+async function segment({file:source, seconds}, layer, out) {
   // Las dos ventanas conservan el mismo reloj. La vista derecha mantiene íntegra la pieza.
+  // Distribuir el movimiento de los clips breves en los 10 s completos. El relleno solo cubre redondeos.
+  const speed = Math.max(1,10/seconds).toFixed(8);
   const filter = [
-    '[0:v]setpts=PTS-STARTPTS,fps=24,tpad=stop_mode=clone:stop_duration=5,trim=end_frame=240,split=2[v1][v2]',
+    '[0:v]setpts=(PTS-STARTPTS)*'+speed+',fps=24,tpad=stop_mode=clone:stop_duration=0.5,trim=end_frame=240,split=2[v1][v2]',
     '[v1]scale=1312:1080:force_original_aspect_ratio=increase,crop=1312:1080:(iw-ow)/2:(ih-oh)*(0.42+0.025*t/10),setsar=1[detail]',
     '[v2]scale=608:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=608:1080:(ow-iw)/2:(oh-ih)/2,setsar=1[full]',
     '[detail][full]hstack=inputs=2[spread]',
@@ -201,7 +203,7 @@ export async function renderShowcase(models, {channel, language='es', logoPath, 
       const layer = path.join(tmp,'frame.png');
       const name = 'clip' + i + '.mp4';
       await frame(m,i,models.length,theme,language,layer);
-      await segment(sources[i].file,layer,path.join(tmp,name));
+      await segment(sources[i],layer,path.join(tmp,name));
       clips.push(name);
     }
     await closing(logoPath,theme,language,sources,tmp,path.join(tmp,'end.mp4'));

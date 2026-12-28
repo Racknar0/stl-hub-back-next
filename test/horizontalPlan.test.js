@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { channels, collectSources, dailySlots, clock, describe, planModels, shiftDay } from '../src/services/horizontalPlan.js';
-import { claimDay, bogotaDay } from '../src/services/horizontalShowcase.service.js';
+import { claimDay, bogotaDay, rotatePages } from '../src/services/horizontalShowcase.service.js';
 
 const day='2026-12-31';
 const released={approved:true,status:'PUBLISHED',publishedAt:new Date(day+'T17:00:00Z')};
@@ -63,6 +63,13 @@ test('apertura reciente, control por red y capítulos cada diez segundos',()=>{
   assert.equal(text.timestamps[6].time,'1:00');
   assert.ok(text.title.includes('Figura 0') && text.title.length<=95);
   for (const m of models) assert.ok(text.description.includes(m.modelUrl));
+});
+
+test('Facebook rota a partir del último éxito y tolera una página desconectada',()=>{
+  const pages=['1','2','3'].map(id=>({id}));
+  assert.deepEqual(rotatePages(pages,'2',4).map(p=>p.id),['3','1','2','3']);
+  assert.deepEqual(rotatePages(pages,'4',1),[pages[0]]);
+  assert.deepEqual(rotatePages([],'4',1),[]);
 });
 
 test('dos procesos no pueden reclamar el mismo turno',async()=>{

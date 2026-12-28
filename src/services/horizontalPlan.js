@@ -84,8 +84,8 @@ export function describe(models, channel, language, seed) {
     ['ideas para pintar figuras','figuras de colección','ideas para imprimir en resina'];
   const theme = themes[channels.indexOf(channel)];
   const titles = en
-    ? [subject+' and more | '+n+' '+theme, n+' '+theme+' | '+subject, subject+' opens the lineup · '+n+' STL models']
-    : [subject+' y más | '+n+' '+theme, n+' '+theme+' | '+subject, subject+' abre la selección · '+n+' modelos STL'];
+    ? [subject+' and more | '+n+' '+theme, n+' '+theme+' | '+subject, 'Would you print '+subject+'? | '+n+' STL models']
+    : [subject+' y más | '+n+' '+theme, n+' '+theme+' | '+subject, '¿'+(channel===channels[0]?'Pintarías ':'Imprimirías ')+subject+'? | '+n+' modelos STL'];
   const title = titles[seed % titles.length].slice(0,95);
   const intro = en ? 'A closer look at '+names.slice(0,3).join(', ')+' and more. Find each STL file in the chapters below. Some models require Premium.' :
     'Mira de cerca las piezas de esta selección, desde '+subject+' hasta '+names.at(-1)+'. Encuentra el STL en cada capítulo. Algunos modelos requieren Premium.';

@@ -338,6 +338,10 @@ async function facebookSchedule(count) {
   const pages = await listFacebookPages();
   if (!pages.length) return [];
   const last = (await prisma.systemSetting.findUnique({ where: { key: SETTINGS.LAST_FB_PAGE } }))?.value;
+  return rotatePages(pages,last,count);
+}
+export function rotatePages(pages,last,count) {
+  if (!pages.length) return [];
   const idx = pages.findIndex(p => p.id === String(last));
   return Array.from({ length: count }, (_, i) => pages[(idx + 1 + i) % pages.length]);
 }
