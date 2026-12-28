@@ -94,9 +94,46 @@ async function ask({ area, args, shape, key, settings, db, send, allowFallback }
   }
 }
 
+// Microdólares por token a tarifa estándar, sin cuotas gratuitas ni descuentos.
+// https://aistudio.google.com/docs/pricing y https://cloud.google.com/model-garden/pricing
+const googleRates = new Map([
+  ['gemini-2.5-flash', {input:0.30, audio:1, output:2.50}],
+  ['gemini-3.1-flash-lite', {input:0.25, audio:0.50, output:1.50}],
+  ['gemini-3.5-flash-lite', {input:0.30, audio:0.30, output:2.50}],
+]);
+function googleCost(name, usage) {
+  const rates = googleRates.get(name);
+  if (!rates) return null;
+  const { promptTokenCount:input, totalTokenCount:total, cachedContentTokenCount:cached = 0 } = usage || {};
+  if (![input,total,cached].every(n=>Number.isSafeInteger(n) && n>=0) ||
+      cached > input || total < input || usage.toolUsePromptTokenCount) return null;
+  const audio = usage.promptTokensDetails?.find(d=>d.modality==='AUDIO')?.tokenCount || 0;
+  if (audio > input || (audio && cached && rates.input !== rates.audio)) return null;
+  return Math.ceil((input - cached * 0.9) * rates.input + audio * (rates.audio - rates.input) + (total - input) * rates.output);
+}
+
+// Nunca persistir prompts, archivos, mensajes de error ni credenciales.
+export async function trackGoogle(area, name, run, db = storage, fallback = false) {
+  const started = Date.now();
+  let result, error = true;
+  try {
+    result = await run();
+    error = false;
+    return result;
+  } finally {
+    try {
+      const usage = result?.usageMetadata;
+      db.recordGoogle({area,started,error,fallback,tokens:usage?.totalTokenCount,cost:googleCost(name,usage)});
+    } catch {
+      console.warn('[AI] No se registró el consumo de Gemini.');
+    }
+  }
+}
+
 // Mantiene intacta la configuración nativa de Google, incluso en la ruta de respaldo.
 export function aiClient(area, googleOptions, shape, {db=storage, send=globalThis.fetch, google} = {}) {
-  const original = args => (google || new GoogleGenAI(googleOptions)).models.generateContent(args);
+  const original = (args, fallback) => trackGoogle(area, args.model,
+    () => (google || new GoogleGenAI(googleOptions)).models.generateContent(args), db, fallback);
   return { models:{ async generateContent(args) {
     if (area === 'audio') return original(args);
     let settings;
@@ -106,7 +143,7 @@ export function aiClient(area, googleOptions, shape, {db=storage, send=globalThi
     try {
       return await ask({area,args,shape,settings,db,send,key:db.key(),allowFallback:settings.fallback && googleOptions.apiKey});
     } catch(e) {
-      if (e.fallback) return original(args);
+      if (e.fallback) return original(args,true);
       throw e;
     }
   }}};
@@ -116,8 +153,9 @@ export function available(area,googleKey) {
 }
 export async function configure(input, {db=storage,send=globalThis.fetch}={}) {
   const settings = validateSettings(input);
-  if (Object.keys(input).some(k=>!['providers','fallback','monthlyUsd','revision'].includes(k))) throw invalid('INVALID_CONFIG');
+  if (Object.keys(input).some(k=>!['providers','fallback','monthlyUsd','revision','thumbnails'].includes(k))) throw invalid('INVALID_CONFIG');
   const current = db.config();
+  if (input.thumbnails === undefined) settings.thumbnails = current.thumbnails;
   if (current.revision !== settings.revision) throw invalid('STALE');
   const switching = Object.entries(settings.providers).some(([a,v])=>v==='openai' && current.providers[a]!==v);
   if (switching) {

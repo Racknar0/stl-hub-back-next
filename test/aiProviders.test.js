@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { aiClient, requestBody, shapes, configure, charge } from '../src/services/aiProvider.service.js';
+import { aiClient, requestBody, shapes, configure, charge, trackGoogle } from '../src/services/aiProvider.service.js';
 import { privateStore, defaults, areas, loadProviderEnv } from '../src/services/aiRoutingStore.js';
 import { classifySingleItem } from '../src/helpers/batchAi/callGoogleBatchScan.js';
 import { isAssetNSFW } from '../src/middlewares/nsfwFilter.js';
@@ -30,6 +30,48 @@ test('Gemini conserva el objeto sin adaptar. El audio nunca pasa por OpenAI',asy
   db.save(selected);
   assert.equal(await make('audio').models.generateContent(args),args);
   assert.equal(db.status().usage.calls,0);
+  assert.equal(db.status().geminiUsage.byArea.audio.calls,1);
+  assert.equal(db.status().geminiUsage.byArea.reels.calls,1);
+  assert.equal(db.status().geminiUsage.priced,0);
+});
+
+test('El selector de portadas conserva la opción si escribe un cliente anterior',async t=>{
+  const db = fixture(t);
+  const {thumbnails,...legacy} = db.config();
+  assert.equal(thumbnails,'openai');
+  const local = await configure({...legacy,thumbnails:'local'},{db});
+  assert.equal(local.thumbnails,'local');
+  const update = {...legacy, revision:local.revision};
+  await assert.rejects(configure({...update,thumbnails:'gemini'},{db}),/INVALID_CONFIG/);
+  assert.equal((await configure(update,{db})).thumbnails,'local');
+  const ticket = db.reserve('thumbnails',100,15);
+  db.finish(ticket,30);
+  assert.equal(db.status().usage.byArea.thumbnails,30);
+});
+
+test('Gemini registra llamadas y errores sin datos privados y estima solo el uso medido',async t=>{
+  const db = fixture(t);
+  assert.equal(db.status().geminiUsage.since,null);
+  const answer = {text:secret,usageMetadata:{promptTokenCount:100,totalTokenCount:140}};
+  const google = {models:{generateContent:()=>answer}};
+  const client = aiClient('support',options,null,{db,google});
+  assert.equal(await client.models.generateContent({...args, model:'gemini-3.5-flash-lite'}),answer);
+  await trackGoogle('similarity','gemini-embedding-2',()=>({embeddings:[]}),db);
+  await trackGoogle('batch','unknown',()=>answer,db);
+  const err = new Error(secret);
+  await assert.rejects(trackGoogle('translation','gemini-2.5-flash',()=>{throw err;},db),e=>e===err);
+  const {geminiUsage:g,usage} = db.status();
+  assert.equal(g.cycle,usage.cycle);
+  assert.equal(usage.used,0);
+  assert.equal(g.calls,4);
+  assert.equal(g.errors,1);
+  assert.equal(g.tokens,280);
+  assert.equal(g.priced,1);
+  assert.equal(g.measured,2);
+  assert.equal(g.used,130);
+  assert.equal(g.byArea.support.used,130);
+  assert.equal(g.byArea.similarity.priced,0);
+  assert.ok(!JSON.stringify(g).includes(secret));
 });
 
 test('la activación valida, no devuelve secretos y conserva la selección si falla',async t=>{
@@ -96,6 +138,8 @@ test('respaldo técnico opcional. Una reserva simultánea no supera el presupues
   const pending=db.reserve('reels',950000,1);
   assert.equal((await run(()=>assert.fail())).text,'google');
   assert.equal(db.status().usage.fallbacks,2);
+  assert.equal(db.status().geminiUsage.byArea.reels.fallbacks,2);
+  assert.equal(db.status().geminiUsage.calls,2);
   db.finish(pending,0);
   db.save({...db.config(),fallback:false});
   await assert.rejects(run(async()=>({ok:false,status:429})),/OPENAI_429/);

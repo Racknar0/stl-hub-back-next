@@ -1,6 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { GoogleGenAI } from '@google/genai';
+import { trackGoogle } from './aiProvider.service.js';
 import fs from 'fs';
 import path from 'path';
 
@@ -184,11 +185,11 @@ export const upsertAssetMultimodalVector = async (assetId, options = {}) => {
 
     // 3. Llamar a Gemini Embed 2
     try {
-        const response = await ai.models.embedContent({
+        const response = await trackGoogle('similarity', geminiEmbeddingModel, () => ai.models.embedContent({
             model: geminiEmbeddingModel,
             contents: contentsArr,
             outputDimensionality: MULTIMODAL_DIMENSIONS // Forzar 3072
-        });
+        }));
 
         const vector = response?.embeddings?.[0]?.values;
         if (!Array.isArray(vector) || vector.length === 0) {
@@ -328,11 +329,11 @@ export const searchByImage = async (imageBuffer, mimeType, textContext = '', lim
     }
 
     // Generate embedding
-    const response = await ai.models.embedContent({
+    const response = await trackGoogle('similarity', geminiEmbeddingModel, () => ai.models.embedContent({
       model: geminiEmbeddingModel,
       contents: contentsArr,
       outputDimensionality: MULTIMODAL_DIMENSIONS
-    });
+    }));
 
     const queryVector = response?.embeddings?.[0]?.values;
     if (!Array.isArray(queryVector) || queryVector.length === 0) {
