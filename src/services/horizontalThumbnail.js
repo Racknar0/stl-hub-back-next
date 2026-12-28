@@ -269,9 +269,10 @@ export async function renderThumbnail(models, { channel, language, seed, day, ou
           const shot = await frame(selection[0].videoPath,240,390,selection[0].durationSec);
           const rgb = await sharp(shot).resize(3,3).removeAlpha().raw().toBuffer();
           const palette = rgb.toString('hex').match(/.{6}/g);
-          art = await heroHeadline({hero:selection[0],language,channel,day,placement,seed,palette});
-        } catch {
-          console.warn('[HORIZONTAL] Se usa el titular de reserva para',channel,day);
+          art = await heroHeadline({hero:selection[0],language,channel,day,placement,seed,palette,preview:prepare});
+        } catch (err) {
+          const code=err.sceneCode || (err.publicError || ['UNREADABLE','BRIEF','SCALE'].includes(err.message) ? err.message : 'ART');
+          console.warn('[HORIZONTAL] Se usa el titular de reserva para',channel,day,code);
         }
       }
       art ||= await titleArt(theme.style.theme,language,placement,getLetters).catch(()=>null);
