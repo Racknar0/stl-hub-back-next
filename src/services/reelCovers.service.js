@@ -5,6 +5,7 @@ import sharp from 'sharp';
 import { assertDestination, hasRealResults, invalid, isOriginal, ORIGINAL_PREFIX } from '../utils/reelOriginals.js';
 
 const root = () => path.resolve('uploads');
+export const acceptsCoverFile = platform => platform === 'youtube' || platform === 'instagram';
 export function localCover(rel) {
   if (!/^reels\/cover-[a-f0-9-]{36}\.jpg$/.test(rel)) throw invalid('Ruta de miniatura inválida');
   return path.resolve(root(), rel);
@@ -41,6 +42,7 @@ export async function replaceCover(prisma, id, bytes) {
   const row = await prisma.reelPost.findUnique({ where: { id } });
   if (!isOriginal(row) || hasRealResults(row) || row.publishing) throw invalid('Original no editable',409);
   const plan = assertDestination(row);
+  if (!acceptsCoverFile(plan.platform)) throw invalid('Este destino no envía una portada personalizada',400);
   const cover = bytes ? await storeCover(await normalizeCover(bytes)) : null;
   try {
     const result = await prisma.reelPost.update({

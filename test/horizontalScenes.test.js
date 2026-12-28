@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import sharp from 'sharp';
-import { sceneFor, sceneCost } from '../src/services/horizontalScenes.js';
+import { sceneFor, sceneCost, letterSheet } from '../src/services/horizontalScenes.js';
 import { privateStore } from '../src/services/aiRoutingStore.js';
 
 test('el fondo se prepara una vez, sin enviar imágenes, y el montaje diario no consume API',async t=>{
@@ -43,4 +43,9 @@ test('el fondo se prepara una vez, sin enviar imágenes, y el montaje diario no 
   await assert.rejects(sceneFor('atelier',params),/INVALID_CACHE/);
   await assert.rejects(sceneFor('studio',{...params,prepare:true,store:{config:()=>({}),key:()=>''}}),/KEY_REQUIRED/);
   assert.equal(calls,1);
+  const sheet=await letterSheet('studio',{...params,prepare:true});
+  await assert.rejects(letterSheet('studio',params));
+  assert.equal((await letterSheet('studio',{...params,approve:sheet.hash})).cached,true);
+  assert.equal((await letterSheet('studio',params)).hash,sheet.hash);
+  assert.equal(calls,2);
 });

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import sharp from 'sharp';
 import { parseManifest, draftData, ORIGINAL_PREFIX, bogotaTime, checkSlot } from '../src/utils/reelOriginals.js';
 import { applyMonth, reviewHybrid, coverage } from '../src/services/reelPlans.service.js';
-import { normalizeCover, runCovers } from '../src/services/reelCovers.service.js';
+import { acceptsCoverFile, replaceCover, normalizeCover, runCovers } from '../src/services/reelCovers.service.js';
 
 const day = '2099-01-01';
 const now = +bogotaTime(day,'06:00');
@@ -20,6 +20,15 @@ function db(rows,existing=[]) {
   }}) };
   return { database, writes, run:() => applyMonth(database,rows.map(({ id,updatedAt })=>({id,updatedAt})),now) };
 }
+test('solo Instagram y YouTube admiten adjuntar imagen desde nuestro publicador',async () => {
+  for (const network of [...single,'facebook','threads']) {
+    assert.equal(acceptsCoverFile(network),false);
+    const row=make(1,network);
+    await assert.rejects(replaceCover({reelPost:{findUnique:async()=>row}},1,Buffer.from('test')),/no envía una portada/);
+  }
+  for (const network of ['youtube','instagram']) assert.equal(acceptsCoverFile(network),true);
+});
+
 test('enero completo, tres vídeos por día, ocho redes por vídeo con reservas sin aprobación',async () => {
   const rows=[];
   for (let d=1; d<=31; d++) for(const time of ['08:00','14:00','20:00']) {

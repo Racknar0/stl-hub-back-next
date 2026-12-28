@@ -1,4 +1,4 @@
-import { normalizeCover, storeCover, removeCover } from './reelCovers.service.js';
+import { acceptsCoverFile, normalizeCover, storeCover, removeCover } from './reelCovers.service.js';
 import { createHash } from 'node:crypto';
 import { createReadStream, promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -63,7 +63,7 @@ export async function importOriginal({ prisma, file, manifest, meta, thumbnail, 
           continue;
         }
         if (previous.some(p => p.assetId !== asset.id)) throw invalid('El MP4 ya está asociado a otro modelo', 409);
-        if (jpeg && entry.frameMs == null) {
+        if (jpeg && entry.frameMs == null && acceptsCoverFile(entry.platform)) {
           entry.cover = await storeCover(jpeg);
           covers.push(entry.cover);
         }
