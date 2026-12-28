@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { channels, collectSources, dailySlots, clock, describe, planModels, shiftDay } from '../src/services/horizontalPlan.js';
-import { claimDay } from '../src/services/horizontalShowcase.service.js';
+import { claimDay, bogotaDay } from '../src/services/horizontalShowcase.service.js';
 
 const day='2026-12-31';
 const released={approved:true,status:'PUBLISHED',publishedAt:new Date(day+'T17:00:00Z')};
@@ -9,6 +9,8 @@ const pool=Array.from({length:66},(_,i)=>({id:i+1,assetId:i+101,facebookEligible
   modelUrl:'https://stlgratis.com/asset/item-'+i,assetTitle:'STL - Figura '+i}));
 
 test('tres horarios en Bogotá, incluso en el cambio de mes',()=>{
+  assert.equal(bogotaDay(),bogotaDay(Date.now()));
+  assert.equal(bogotaDay('2027-01-01T04:59:00Z'),day);
   assert.deepEqual(dailySlots(day,'15:00').map(s=>clock(s.at)),['15:00','17:00','19:00']);
   assert.equal(clock(dailySlots(day,'19:59')[2].at),'23:59');
   assert.throws(()=>dailySlots(day,'20:00'));

@@ -1,4 +1,4 @@
-import { invalid, bogotaDay } from '../utils/reelOriginals.js';
+import { invalid, bogotaDay as dateInBogota } from '../utils/reelOriginals.js';
 import { channels as ROTATION_ORDER, dailySlots, defaultLanguage, shiftDay, collectSources, planModels, describe, validTime, clock } from './horizontalPlan.js';
 import { libraryStats, resolveCut, mediaExists } from './horizontalLibrary.js';
 import { renderShowcase } from './horizontalRender.js';
@@ -6,6 +6,7 @@ import { renderThumbnail } from './horizontalThumbnail.js';
 import { setShortCover } from './youtube.service.js';
 import { randomUUID } from 'node:crypto';
 export { dailySlots };
+export const bogotaDay = (date = Date.now()) => dateInBogota(date);
 import fs from 'fs';
 import path from 'path';
 import { PrismaClient } from '@prisma/client';
