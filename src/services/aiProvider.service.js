@@ -116,15 +116,14 @@ export function available(area,googleKey) {
 }
 export async function configure(input, {db=storage,send=globalThis.fetch}={}) {
   const settings = validateSettings(input);
-  const secret = typeof input.key === 'string' ? input.key.trim() : '';
-  if (secret && !/^sk-[A-Za-z0-9_-]{20,450}$/.test(secret)) throw invalid('KEY_FORMAT');
+  if (Object.keys(input).some(k=>!['providers','fallback','monthlyUsd','revision'].includes(k))) throw invalid('INVALID_CONFIG');
   const current = db.config();
   if (current.revision !== settings.revision) throw invalid('STALE');
   const switching = Object.entries(settings.providers).some(([a,v])=>v==='openai' && current.providers[a]!==v);
-  if (secret || switching) {
+  if (switching) {
     const answer = await ask({area:'test',args:{contents:'Devuelve el campo ok con valor true.',config:{maxOutputTokens:150}},
-      shape:object({ok:{type:'boolean'}}),key:secret || db.key(),settings,db,send,allowFallback:false});
+      shape:object({ok:{type:'boolean'}}),key:db.key(),settings,db,send,allowFallback:false});
     if (!JSON.parse(answer.text).ok) throw invalid('INVALID_RESULT');
   }
-  return db.save(settings,secret);
+  return db.save(settings);
 }

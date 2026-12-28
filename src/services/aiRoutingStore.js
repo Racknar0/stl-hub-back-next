@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import 'dotenv/config';
+import { parse } from 'dotenv';
 
 export const areas = ['reels', 'pinterest', 'assets', 'batch', 'translation', 'support'];
 export const model = 'gpt-6-luna';
@@ -21,7 +23,35 @@ export function validateSettings(value) {
 }
 
 // Solo el proceso del backend tiene acceso al directorio privado. Nunca se sirve por HTTP.
-export function privateStore(dir = path.resolve('private-media/ai')) {
+const privateDir = path.resolve('private-media/ai');
+
+// Se respeta la variable inyectada por el entorno o cargada desde el .env principal.
+// Convertir una sola vez la credencial del primer despliegue, sin exponerla por HTTP.
+export function loadProviderEnv(dir, env) {
+  if (env.OPENAI_API_KEY?.trim()) return;
+  const target = path.join(dir, '.env');
+  const previous = path.join(dir, 'credential.json');
+  const old = fs.existsSync(previous) ? JSON.parse(fs.readFileSync(previous, 'utf8')).secret : '';
+  if (old && !fs.existsSync(target)) {
+    if (!/^sk-[A-Za-z0-9_-]{20,450}$/.test(old)) throw invalid('KEY_FORMAT');
+    const tmp = path.join(dir, randomUUID() + '.tmp');
+    try {
+      fs.writeFileSync(tmp, '# Autenticación de las solicitudes de generación de STL HUB en OpenAI.\nOPENAI_API_KEY=' + old + '\n',
+        {mode:0o600, flag:'wx', flush:true});
+      try { fs.linkSync(tmp, target); } catch(e) { if (e.code !== 'EEXIST') throw e; }
+    } finally { fs.rmSync(tmp, {force:true}); }
+  }
+  if (!fs.existsSync(target)) return;
+  const value = parse(fs.readFileSync(target)).OPENAI_API_KEY?.trim();
+  if (!value) return;
+  env.OPENAI_API_KEY = value;
+  if (old && value === old) fs.rmSync(previous,{force:true});
+}
+
+try { loadProviderEnv(privateDir, process.env); }
+catch { console.warn('[AI] No se pudo cargar la configuración privada de OpenAI.'); }
+
+export function privateStore(dir = privateDir, env = process.env) {
   const file = name => path.join(dir, name);
   function read(name, initial) {
     try { return JSON.parse(fs.readFileSync(file(name), 'utf8')); }
@@ -47,18 +77,17 @@ export function privateStore(dir = path.resolve('private-media/ai')) {
     try { return fn(); } finally { fs.rmdirSync(lock); }
   }
   const config = () => validateSettings(read('settings.json', defaults));
-  const key = () => read('credential.json', null)?.secret || process.env.OPENAI_API_KEY?.trim() || '';
+  const key = () => env.OPENAI_API_KEY?.trim() || '';
   const month = () => new Date().toISOString().slice(0,7);
   const totals = cycle => read(cycle + '.json', { cycle, used:0, calls:0, fallbacks:0, errors:0, byArea:{} });
   function status() {
-    return { ...config(), model, connected: Boolean(key()), usage: totals(month()) };
+    return { ...config(), model, connected: Boolean(key()), google:Boolean(env.GEMINI_API_KEY || env.GOOGLE_API_KEY), usage: totals(month()) };
   }
-  function save(input, secret) {
+  function save(input) {
     const next = validateSettings(input);
     return edit(() => {
       if (next.revision !== config().revision) throw invalid('STALE');
-      if (!secret && !key() && Object.values(next.providers).includes('openai')) throw invalid('KEY_REQUIRED');
-      if (secret) write('credential.json', { secret });
+      if (!key() && Object.values(next.providers).includes('openai')) throw invalid('KEY_REQUIRED');
       write('settings.json', { ...next, revision: next.revision + 1 });
       return status();
     });

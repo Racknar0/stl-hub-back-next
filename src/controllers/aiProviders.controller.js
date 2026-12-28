@@ -14,9 +14,5 @@ export function readProviders(req,res) {
 
 export function writeProviders(req,res) {
   if (!req.is('application/json')) return res.status(415).end();
-  return reply(res,async ()=>{
-    const input = req.body;
-    try { return await configure(input); }
-    finally { if (input) delete input.key; }
-  });
+  return reply(res,()=>configure(req.body));
 }
