@@ -5,6 +5,7 @@ import { renderShowcase } from './horizontalRender.js';
 import { renderThumbnail } from './horizontalThumbnail.js';
 import { setShortCover } from './youtube.service.js';
 import { randomUUID } from 'node:crypto';
+import { isAssetNSFW } from '../middlewares/nsfwFilter.js';
 export { dailySlots };
 export const bogotaDay = (date = Date.now()) => dateInBogota(date);
 import fs from 'fs';
@@ -139,6 +140,10 @@ async function reserveJob() {
   };
 }
 
+export function publicModel(asset) {
+  return Boolean(asset?.slug && asset.status==='PUBLISHED' && !isAssetNSFW(asset));
+}
+
 async function inventory(day) {
   const [reels, history] = await Promise.all([
     prisma.reelPost.findMany({where:{status:'PUBLISHED',approved:true,simulated:false,publishedAt:{lte:new Date()},assetId:{not:null}},
@@ -151,8 +156,9 @@ async function inventory(day) {
   const missing = [...new Set(history.flatMap(h=>h.modelIds||[]).filter(id=>Number.isInteger(id)&&!assetMap.has(id)))];
   if (missing.length) for (const r of await prisma.reelPost.findMany({where:{id:{in:missing}},select:{id:true,assetId:true}})) assetMap.set(r.id,r.assetId);
   const sources = collectSources(reels,resolveCut,mediaExists);
-  const assets = await prisma.asset.findMany({where:{id:{in:sources.map(m=>m.assetId)}},select:{id:true,slug:true,title:true,titleEn:true}});
-  const byId = new Map(assets.map(a=>[a.id,a]));
+  const assets = await prisma.asset.findMany({where:{id:{in:sources.map(m=>m.assetId)}},
+    select:{id:true,slug:true,title:true,titleEn:true,status:true,categories:{select:{slug:true}},tags:{select:{slug:true}}}});
+  const byId = new Map(assets.filter(publicModel).map(a=>[a.id,a]));
   const pool = sources.filter(r=>byId.get(r.assetId)?.slug).map(({results,trendInfo,...r})=>({...r,asset:byId.get(r.assetId)}));
   const clean = pool.filter(r=>r.clean).length;
   return {pool,stats:{models:pool.length,clean,legacy:pool.length-clean},

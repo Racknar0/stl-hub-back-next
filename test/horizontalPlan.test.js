@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { channels, collectSources, dailySlots, clock, describe, planModels, shiftDay } from '../src/services/horizontalPlan.js';
-import { claimDay, bogotaDay, rotatePages } from '../src/services/horizontalShowcase.service.js';
+import { claimDay, bogotaDay, rotatePages, publicModel } from '../src/services/horizontalShowcase.service.js';
 
 const day='2026-12-31';
 const released={approved:true,status:'PUBLISHED',publishedAt:new Date(day+'T17:00:00Z')};
@@ -63,6 +63,16 @@ test('apertura reciente, control por red y capítulos cada diez segundos',()=>{
   assert.equal(text.timestamps[6].time,'1:00');
   assert.ok(text.title.includes('Figura 0') && text.title.length<=95);
   for (const m of models) assert.ok(text.description.includes(m.modelUrl));
+});
+
+test('los capítulos admiten Premium público y excluyen borradores o enlaces restringidos',()=>{
+  const model={status:'PUBLISHED',isPremium:true,slug:'figura',title:'Figura',tags:[],categories:[]};
+  assert.equal(publicModel(model),true);
+  assert.equal(publicModel({...model,status:'DRAFT'}),false);
+  assert.equal(publicModel({...model,slug:''}),false);
+  assert.equal(publicModel({...model,tags:[{slug:'nsfw'}]}),false);
+  assert.equal(publicModel({...model,categories:[{slug:'nsfw'}]}),false);
+  assert.equal(publicModel({...model,title:'Figura NSFW'}),false);
 });
 
 test('Facebook rota a partir del último éxito y tolera una página desconectada',()=>{
