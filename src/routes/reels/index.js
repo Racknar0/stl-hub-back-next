@@ -1,4 +1,5 @@
 import { coverage } from '../../services/reelPlans.service.js';
+import { addReelPreviews } from '../../services/reelPreviews.js';
 import { uploadOriginal, reserveMonth, editCover, retryCover } from '../../controllers/reelOriginals.controller.js';
 import { assertDestination, bogotaDay, hasRealResults, isOriginal, legacyOnly } from '../../utils/reelOriginals.js';
 import { hasBase, manualChanges } from '../../utils/reelCopy.js';
@@ -179,6 +180,7 @@ router.post('/ai-generate', requireAuth, requireAdmin, async (req, res) => {
 router.get('/tray', requireAuth, requireAdmin, async (req, res) => {
   try {
     const posts = await prisma.reelPost.findMany({ where: { scheduledAt: null, status: { not: 'PUBLISHED' } }, orderBy: { createdAt: 'asc' } });
+    await addReelPreviews(prisma, posts);
     res.json({ posts });
   } catch (error) { sendError(res, error); }
 });
@@ -206,6 +208,7 @@ router.get('/month', requireAuth, requireAdmin, async (req, res) => {
     }).filter(p => isOriginal(p)
       ? bogotaDay(p.scheduledAt).slice(0, 7) === String(y) + '-' + String(m + 1).padStart(2, '0')
       : new Date(p.scheduledAt) >= new Date(y, m, 1) && new Date(p.scheduledAt) < new Date(y, m + 1, 1));
+    await addReelPreviews(prisma, posts);
     const postsByDay = {};
     // Normalmente 1 por día, pero "Publicar ahora" puede sumar otro al día de hoy
     for (const post of posts) {
