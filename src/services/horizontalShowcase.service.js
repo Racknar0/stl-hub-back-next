@@ -14,6 +14,7 @@ import { PrismaClient } from '@prisma/client';
 import youtube, { listChannels as youtubeChannels } from './youtube.service.js';
 import { createShortLink } from './shortLinks.service.js';
 import { metaConfigured, listFacebookPages, publishFacebookVideo } from './metaReels.service.js';
+import { canRetry413, deliverHorizontal } from './facebookDelivery.js';
 
 export const prisma = new PrismaClient();
 const SETTINGS = {
@@ -419,7 +420,7 @@ async function facebookTexts(record, page) {
  * Publica una recopilación ya generada en la Página de Facebook en turno (video normal 16:9 + primer comentario).
  * Con background: true valida, devuelve enseguida y la subida sigue en segundo plano (el panel consulta el estado).
  */
-export async function publishToFacebook(compilationId, { background = false } = {}) {
+export async function publishToFacebook(compilationId, { background = false, retry413Page = null } = {}) {
   if (!metaConfigured()) throw new Error('Facebook no está configurado en el servidor (faltan las claves META_ del .env)');
   const record = await prisma.horizontalCompilation.findUnique({ where: { id: Number(compilationId) } });
   if (!record) throw new Error('Recopilación no encontrada');
@@ -431,17 +432,22 @@ export async function publishToFacebook(compilationId, { background = false } = 
   if (record.status !== 'PUBLISHED' || !record.youtubeVideoId) throw invalid('YouTube debe confirmar primero la publicación',409);
   await validateSources(record,true);
   const day = bogotaDay();
-  if (await alreadyShared(day) || !await claimDay('HORIZONTAL_FB_DAY',day)) throw invalid('Facebook ya tiene un envío o intento hoy',409);
+  if (await alreadyShared(day)) throw invalid('Facebook ya tiene un envío hoy',409);
+  if (retry413Page !== null) {
+    const slot = await prisma.systemSetting.findUnique({where:{key:'HORIZONTAL_FB_DAY'}});
+    if (slot?.value !== day || !canRetry413(record,retry413Page) || bogotaDay(record.updatedAt) !== day ||
+        !await claimDay('HORIZONTAL_FB_RETRY_413',day)) throw invalid('Reintento no disponible',409);
+  } else if (!await claimDay('HORIZONTAL_FB_DAY',day)) throw invalid('Facebook ya tiene un intento hoy',409);
   fbRunning.add(record.id);
   const run = async () => {
     let page = null;
     try {
-      page = await nextFacebookPage();
+      page = retry413Page === null ? await nextFacebookPage() : (await listFacebookPages()).find(p => p.id === retry413Page);
       if (!page) throw new Error('No hay Páginas de Facebook asignadas al usuario del sistema');
       const texts = await facebookTexts(record, page);
-      const result = await publishFacebookVideo({
-        pageId: page.id, videoAbsPath, title: record.title, description: texts.description, firstComment: texts.firstComment,
-      });
+      const result = await deliverHorizontal(videoAbsPath, file => publishFacebookVideo({
+        pageId: page.id, videoAbsPath:file, title: record.title, description: texts.description, firstComment: texts.firstComment,
+      }));
       await prisma.systemSetting.upsert({
         where: { key: SETTINGS.LAST_FB_PAGE },
         create: { key: SETTINGS.LAST_FB_PAGE, value: page.id, description: 'Última Página de Facebook donde se publicó un video horizontal' },
