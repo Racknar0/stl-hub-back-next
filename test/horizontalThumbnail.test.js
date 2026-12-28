@@ -5,9 +5,23 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import sharp from 'sharp';
-import { renderThumbnail, thumbnailDesign } from '../src/services/horizontalThumbnail.js';
+import { renderThumbnail, thumbnailDesign, hybridPlacement } from '../src/services/horizontalThumbnail.js';
 
 const channels = ['Ozaru_art', 'stlgratis', 'stl-gratis'];
+
+test('rotación en Bogotá: un titular por lado y un formato horizontal cada día',()=>{
+  const seen = channels.map(()=>new Set());
+  for (let i=0;i<31;i++) {
+    const day=new Date(Date.UTC(2026,11,28+i)).toISOString().slice(0,10);
+    const slots=channels.map((channel,k)=>{
+      const p=hybridPlacement(channel,day);
+      seen[k].add(p);
+      return ['top','bottom'].includes(p)?'banner':p.split('-')[0];
+    });
+    assert.deepEqual(slots.sort(),['banner','left','right']);
+  }
+  assert.deepEqual(seen.map(s=>s.size),[6,6,6]);
+});
 
 test('miniaturas: 1.200 diseños por canal y sin repeticiones consecutivas, incluso al reiniciar el ciclo', () => {
   const all = new Set();
@@ -88,12 +102,14 @@ test('miniaturas: genera las seis composiciones con FFmpeg, conserva los tres co
   assert.equal(failed.mode,'local');
   assert.equal(failed.reason,'COMPOSITION');
   const data = await fs.readFile(opts.outputPath);
+  const sheet = await sharp(data).resize(1536,1024,{fit:'fill'}).png().toBuffer();
   for (const [channel,seed] of variants) {
-    const design = await renderThumbnail(models, {...opts,channel,seed,hybrid:true,getScene:async (theme,options)=>{
+    const design = await renderThumbnail(models, {...opts,channel,seed,hybrid:true,getLetters:async()=>({data:sheet}),getScene:async (theme,options)=>{
       assert.equal(options.prepare,false);
       return {data,cached:true,cost:0};
     }});
     assert.equal(design.mode,'hybrid');
+    assert.equal(design.typography.includes('letters'),channel !== 'Ozaru_art');
     const meta=await sharp(opts.outputPath).metadata();
     assert.deepEqual([meta.width,meta.height,meta.format],[1280,720,'jpeg']);
   }

@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import sharp from 'sharp';
-import { sceneFor } from './horizontalScenes.js';
+import { sceneFor, letterSheet } from './horizontalScenes.js';
 
 const run = promisify(execFile);
 const width = 1280;
@@ -162,27 +162,49 @@ async function heading({ style, key, ink, base }, language, seed, [x, y, w, h], 
   return { input:data, left:x + Math.floor((w - info.width) / 2), top:y + Math.floor((h - info.height) / 2) };
 }
 
-async function composeHybrid(theme, scene, models, count, language, seed, logoPath) {
-  const {ink,base,style,key} = theme;
-  const layout = Object.keys(layouts).indexOf(key.layout);
-  const flipped = layout % 2 === 1;
-  const variant = Math.floor(layout / 2);
+export function hybridPlacement(channel, day) {
+  const offset = Object.keys(styles).indexOf(String(channel).toLowerCase());
+  const ordinal = Date.parse(day+'T00:00:00Z') / 86400000;
+  if (offset < 0 || !Number.isInteger(ordinal)) throw new Error('Fecha o canal inválido');
+  // En un mismo día hay siempre una composición izquierda, una derecha y una horizontal.
+  return ['left','right','top','left-wide','right-wide','bottom'][((ordinal+offset)%6+6)%6];
+}
+
+async function titleArt(theme,language,placement,getLetters) {
+  if (language !== (theme === 'atelier' ? 'es' : 'en')) return null;
+  const {data} = await getLetters(theme);
+  const wide = placement === 'top' || placement === 'bottom';
+  const right = placement === 'right' || placement === 'left-wide';
+  const region = wide ? {left:0,top:0,width:1536,height:400}
+    : {left:right?768:0,top:400,width:768,height:624};
+  const block = await sharp(data).extract(region).png().toBuffer();
+  const buffer = await sharp(block).trim({background:'#000000',threshold:25}).png().toBuffer();
+  return {buffer,name:theme+'-letters-'+(wide?'wide':right?'b':'a')};
+}
+
+async function composeHybrid(theme, scene, models, count, language, seed, logoPath, placement, art) {
+  const {ink,base,style} = theme;
+  const flipped = placement.startsWith('right');
+  const variant = placement.endsWith('wide') ? 1 : 0;
+  const banner = placement === 'top' || placement === 'bottom';
+  const bottom = placement === 'bottom';
   const x = flipped ? 793 : 50;
   const y = [0,-26,24][variant];
   const photo = sharp(scene.data);
   if (flipped) photo.flop();
   const plate = await photo.resize(width,height).modulate({ saturation:1.12 }).png().toBuffer();
   const shade = svg(width,height,`<defs>
-    <linearGradient id="shade" x1="${flipped?1:0}" x2="${flipped?0:1}" y1="0" y2="0">
+    <linearGradient id="shade" x1="${flipped?1:0}" x2="${banner||flipped?0:1}" y1="${bottom?1:0}" y2="${banner&&!bottom?1:0}">
       <stop stop-color="${base}" stop-opacity=".43"/><stop offset=".31" stop-color="#060713" stop-opacity=".70"/>
       <stop offset=".68" stop-color="#05040b" stop-opacity=".12"/>
     </linearGradient></defs><rect width="1280" height="720" fill="url(#shade)"/>`);
   const layers = [{input:shade}];
   // Los márgenes, y no las figuras, absorben la inclinación del marco.
-  const boxes = [
+  const boxes = banner ? [
+    [470,bottom?12:187,340,520],[134,bottom?40:227,310,455],[836,bottom?40:227,310,455]
+  ] : [
     [[488,32,404,656],[917,31,313,321],[917,368,313,321]],
-    [[856,24,405,672],[509,31,313,321],[509,368,313,321]],
-    [[692,40,366,600],[477,115,204,298],[1069,296,204,298]]
+    [[856,24,405,672],[509,31,313,321],[509,368,313,321]]
   ][variant];
   for (const i of [1,2,0]) {
     const [bx,by,w,h] = boxes[i];
@@ -190,29 +212,42 @@ async function composeHybrid(theme, scene, models, count, language, seed, logoPa
     const panel = await portrait(models[i],[left,by,w,h],theme,i===0);
     layers.push(panel);
   }
-  const phrase = style[language][(seed + Math.floor(seed / 5)) % 5];
-  const words = phrase.split(' ');
-  const middle = words.length === 2 ? 1 : words[0].length >= words.at(-1).length ? 1 : 2;
-  const lines = [words.slice(0,middle).join(' '), words.slice(middle).join(' ')];
-  for (const [i,line] of lines.entries()) {
-    const w = Math.min(414, line.length * (i ? 102 : 82));
-    const h = Math.min(i ? 130 : 95, Math.floor(w / line.length * 1.8));
-    layers.push(await heading(i ? theme : {...theme,ink:'#ffffff'},language,seed,
-      [x + Math.floor((414-w)/2),y + (i ? 341 : 314-h),w,h],line));
+  const titleY = bottom ? 533 : 6;
+  if (art) {
+    const [cx,cy,w,h] = banner ? [633,titleY+86,740,163] : [x+207,340+y,454,320];
+    const {data,info} = await sharp(art).resize(w,h,{fit:'inside'}).png().toBuffer({resolveWithObject:true});
+    layers.push({input:data,left:cx-Math.floor(info.width/2),top:cy-Math.floor(info.height/2),blend:'screen'});
+  } else if (banner) {
+    layers.push(await heading(theme,language,seed,[278,titleY+33,706,98]));
+  } else {
+    const phrase = style[language][(seed + Math.floor(seed / 5)) % 5];
+    const words = phrase.split(' ');
+    const middle = words.length === 2 ? 1 : words[0].length >= words.at(-1).length ? 1 : 2;
+    const lines = [words.slice(0,middle).join(' '), words.slice(middle).join(' ')];
+    for (const [i,line] of lines.entries()) {
+      const w = Math.min(414, line.length * (i ? 102 : 82));
+      const h = Math.min(i ? 130 : 95, Math.floor(w / line.length * 1.8));
+      layers.push(await heading(i ? theme : {...theme,ink:'#ffffff'},language,seed,
+        [x + Math.floor((414-w)/2),y + (i ? 341 : 314-h),w,h],line));
+    }
   }
   const label = count + (language === 'es' ? ' MODELOS STL' : ' STL MODELS');
   const labelText = await sharp({text:{text:'<span foreground="'+ink+'" letter_spacing="3000">'+label+'</span>',
-    font:'Arial,DejaVu Sans Bold 46',rgba:true}}).resize(318,33,{fit:'fill'}).png().toBuffer();
-  layers.push({input:svg(414,70,`<path stroke="${ink}" stroke-width="3" d="M0 0H414 M0 68H414"/>`),left:x,top:511+y},
-    {input:labelText,left:x+48,top:529+y});
+    font:'Arial,DejaVu Sans Bold 46',rgba:true}}).resize(banner?200:320,40,{fit:'inside'}).png().toBuffer({resolveWithObject:true});
+  const band = banner ? 222 : 414;
+  const bandX = banner ? 1018 : x;
+  const bandY = banner ? titleY+(bottom?16:52) : 518+y;
+  layers.push({input:svg(band,70,`<path stroke="${ink}" stroke-width="3" d="M0 1H${band} M0 68H${band}"/>`),left:bandX,top:bandY},
+    {input:labelText.data,left:bandX+Math.floor((band-labelText.info.width)/2),top:bandY+Math.floor((70-labelText.info.height)/2)});
   if (logoPath) {
     const logo = await sharp(logoPath).trim().resize(225,102,{fit:'inside'}).png().toBuffer({resolveWithObject:true});
-    layers.push({input:logo.data,left:x+Math.floor((414-logo.info.width)/2),top:82+y});
+    layers.push({input:logo.data,left:banner ? 28 : x+Math.floor((414-logo.info.width)/2),top:banner ? titleY+41 : 68+y});
   }
   return sharp(plate).composite(layers).jpeg({quality:93,chromaSubsampling:'4:4:4'}).toBuffer();
 }
 
-export async function renderThumbnail(models, { channel, language, seed, outputPath, logoPath, hybrid=false, prepare=false, getScene=sceneFor }) {
+export async function renderThumbnail(models, { channel, language, seed, day, outputPath, logoPath, hybrid=false, prepare=false,
+  getScene=sceneFor, getLetters=letterSheet }) {
   const theme = design(channel, seed);
   if (!['es', 'en'].includes(language)) throw new Error('Idioma de miniatura inválido');
   if (!path.isAbsolute(outputPath) || !/\.jpe?g$/i.test(outputPath)) throw new Error('Se requiere una ruta absoluta JPG');
@@ -226,10 +261,13 @@ export async function renderThumbnail(models, { channel, language, seed, outputP
   if (hybrid) {
     try {
       const scene = await getScene(theme.style.theme, {prepare});
-      const jpg = await composeHybrid(theme,scene,selection,models.length,language,seed,logoPath);
+      const placement = hybridPlacement(channel, day || new Date(seed%6 * 86400000).toISOString().slice(0,10));
+      const art = await titleArt(theme.style.theme,language,placement,getLetters).catch(()=>null);
+      const jpg = await composeHybrid(theme,scene,selection,models.length,language,seed,logoPath,placement,art?.buffer);
       if (jpg.length >= 2000000) throw new Error('JPG demasiado grande');
       await fs.writeFile(outputPath,jpg);
-      return {...theme.key,mode:'hybrid',background:theme.style.theme+'-v1',cached:scene.cached,costMicroUsd:scene.cost};
+      return {...theme.key,layout:placement,typography:art?.name || theme.key.typography,
+        mode:'hybrid',background:theme.style.theme+'-v1',cached:scene.cached,costMicroUsd:scene.cost};
     } catch (e) {
       reason = e.sceneCode || (e.publicError ? e.message : 'COMPOSITION');
     }
