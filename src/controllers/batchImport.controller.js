@@ -7,6 +7,7 @@ import { buildBatchScanRequestData } from '../helpers/batchAi/buildBatchScanRequ
 import { callGoogleBatchScan } from '../helpers/batchAi/callGoogleBatchScan.js';
 import { extractArchiveWithFallback, isUnsupportedArchiveMethodError } from '../utils/archiveExtractor.js';
 import sharp from 'sharp';
+import { collectFolderStats, newBatchPhotos } from '../services/batchFolderScan.service.js';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
 import { batchAccountLimitMb, batchAccountFreeMb, isActiveBatchBackup } from '../utils/batchAccountCapacity.js';
 import { getBatchQrReview, getBatchQrReviewSummary, getBlockedBatchQrReviews, requireBatchQrReviewsForQueue, decideBatchQrFinding, approveBatchQrHandle, approveAllPendingBatchQrFindings, normalizeBatchQrHandle, queueBatchQrReview, retryBatchQrReview, rescanBatchPhotos, excludeBatchGalleryImage, normalizeBatchImagePath, getBatchGalleryExcludedPaths } from '../services/batchQrReview.service.js';
@@ -359,36 +360,6 @@ function getShallowDirSnapshot(dirPath) {
       files: 0,
     };
   }
-}
-
-function collectFolderStats(dirPath) {
-  let fileCount = 0;
-  let totalBytes = 0;
-
-  const walk = (dir) => {
-    let entries = [];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-
-    for (const entry of entries) {
-      const abs = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(abs);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      fileCount += 1;
-      try {
-        totalBytes += fs.statSync(abs).size;
-      } catch {}
-    }
-  };
-
-  walk(dirPath);
-  return { fileCount, totalBytes };
 }
 
 function removeDirIfEmpty(absDir) {
@@ -976,7 +947,7 @@ export const scanLocalDirectory = async (req, res) => {
         );
 
         const assetPath = path.join(batchPath, assetFolder);
-        const stats = collectFolderStats(assetPath);
+        const stats = collectFolderStats(assetPath, UPLOADS_DIR);
         const statsMB = Number((Number(stats.totalBytes || 0) / (1024 * 1024)).toFixed(2));
         console.info(`[BATCH SCAN][ITEM][STATS] path=${phaseItemLabel} files=${Number(stats.fileCount || 0)} sizeMB=${statsMB}`);
         const isEmptyAssetFolder = Number(stats.fileCount || 0) <= 0;
@@ -1057,11 +1028,25 @@ export const scanLocalDirectory = async (req, res) => {
               },
               { log: false }
             );
-            await prisma.batchImportItem.update({
-              where: { id: existingItem.id },
+            const additions = newBatchPhotos(existingItem, stats.images);
+            if (additions.length) {
+              updateData.images = [...(existingItem.images ?? []), ...additions];
+              updateData.pesoMB = statsMB;
+            }
+
+            // Si alguien editó o encoló el modelo durante el escaneo, respetar su versión.
+            const { count } = await prisma.batchImportItem.updateMany({
+              where: { id: existingItem.id, status: existingItem.status, updatedAt: existingItem.updatedAt },
               data: updateData,
             });
-            console.info(`[BATCH SCAN][ITEM][EXISTING_UPDATE] id=${existingItem.id} statusPrev=${existingItem.status} path=${phaseItemLabel}`);
+            if (count && additions.length) {
+              existingItem.images = updateData.images;
+              existingItem.pesoMB = statsMB;
+              queueBatchQrReview(existingItem).catch((error) => {
+                console.error('[BATCH QR] No se pudo programar revisión:', error.message);
+              });
+            }
+            console.info(`[BATCH SCAN][ITEM][EXISTING_UPDATE] id=${existingItem.id} statusPrev=${existingItem.status} path=${phaseItemLabel} updated=${count} addedPhotos=${count ? additions.length : 0}`);
           }
 
           aiScannedItems.push({
@@ -1095,27 +1080,8 @@ export const scanLocalDirectory = async (req, res) => {
           const uniqueTitle = await ensureUniqueBatchTitle(rawBaseTitle, reservedKeys);
           const bilingualTitle = normalizeBilingualTitlePair(uniqueTitle, uniqueTitle, rawBaseTitle);
 
-          // Calculate size
-          let pesoMB = 0;
-          try {
-             const totalBytes = Number(stats.totalBytes || 0);
-             pesoMB = Number((totalBytes / (1024 * 1024)).toFixed(2));
-          } catch(e) {}
-
-          // Detectar imágenes
-          const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
-          let images = [];
-          try {
-            const findImages = (dir) => {
-              for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-                const p = path.join(dir, e.name);
-                if (e.isFile() && IMAGE_EXTS.includes(path.extname(e.name).toLowerCase())) {
-                  images.push(path.relative(UPLOADS_DIR, p).replace(/\\/g, '/'));
-                } else if (e.isDirectory()) findImages(p);
-              }
-            };
-            findImages(assetPath);
-          } catch {}
+          const pesoMB = statsMB;
+          const images = stats.images;
 
           setBatchScanStatus(
             {
