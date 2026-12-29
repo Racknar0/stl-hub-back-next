@@ -7,7 +7,7 @@ import { getTopDownloads } from '../../controllers/metrics.controller.js'
 import { getTaxonomyCounts } from '../../controllers/metrics.controller.js'
 import { getRecentDownloads } from '../../controllers/metrics.controller.js'
 import { recordSearchEvent, recordSearchClick, getSearchInsights, getRecentSearches, getTopSearchQueries, getSiteVisitsMetrics, getSiteVisitsTimeseries, getTopPages, recordPlanClick, getPlanClickTimeseries } from '../../controllers/metrics.controller.js'
-import { recordCampaignVisit } from '../../controllers/metrics.controller.js'
+import { recordCampaignVisit, recordCommerceEvents } from '../../controllers/metrics.controller.js'
 import { getSalesMetrics, getTrafficSources } from '../../controllers/metrics.controller.js'
 import { requireAuth, requireAdmin } from '../../middlewares/auth.js'
 import { getFreebieRollTimeseries } from '../../controllers/freebieMetrics.controller.js'
@@ -21,6 +21,7 @@ router.post('/search', recordSearchEvent)
 router.post('/search/:id/click', recordSearchClick)
 router.get('/top-search-queries', getTopSearchQueries)
 router.post('/campaign-visit', recordCampaignVisit)
+router.post('/commerce', recordCommerceEvents)
 router.post('/plan-click', recordPlanClick)
 
 // El resto de endpoints de métricas son administrativos

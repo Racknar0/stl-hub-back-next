@@ -20,6 +20,7 @@ import {
   findOwnedAttempt,
   finishWebhookLog,
   mapMercadoPagoStatusToAttempt,
+  missingAttemptContext,
   updateAttempt,
 } from '../utils/paymentAttempts.js';
 
@@ -492,6 +493,7 @@ async function createMercadoPagoPreference(req, res) {
 
     attempt = await updateAttempt(prisma, attempt, {
       status: 'CHECKOUT_CREATED',
+      ...missingAttemptContext(attempt, req),
       externalCheckoutId: preference?.id || undefined,
       amount: Number(selectedPlan.price),
       currency: String(selectedPlan.currency || 'USD').toUpperCase(),

@@ -1,5 +1,6 @@
 import { aiClient, available } from '../services/aiProvider.service.js';
 import { assetSizeFilter } from '../utils/assetSizeFilter.js';
+import { getCommerceContext } from '../utils/commerce.js';
 import { PrismaClient } from '@prisma/client';
 import { transporter } from './nodeMailerController.js';
 import path from 'path';
@@ -3421,7 +3422,7 @@ export const requestDownload = async (req, res) => {
       }
 
       await prisma.downloadHistory.create({
-        data: { userId, assetId: id, assetTitle },
+        data: { userId, assetId: id, assetTitle, journeyId: getCommerceContext(req).journeyId },
       });
     }
 

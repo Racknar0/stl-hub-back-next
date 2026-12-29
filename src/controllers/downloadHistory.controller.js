@@ -13,6 +13,7 @@ export const listUserDownloads = async (req, res) => {
     const [total, items] = await prisma.$transaction([
       prisma.downloadHistory.count({ where: { userId } }),
       prisma.downloadHistory.findMany({
+        select: { id: true, userId: true, assetId: true, assetTitle: true, downloadedAt: true },
         where: { userId },
         orderBy: { downloadedAt: 'desc' },
         skip: (page - 1) * pageSize,

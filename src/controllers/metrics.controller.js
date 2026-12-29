@@ -3,9 +3,12 @@ import jwt from 'jsonwebtoken';
 import { execFileSync } from 'child_process';
 import path from 'path';
 import crypto from 'crypto';
-import { extractTrackingFromBody, extractVisitIdentityFromRequest, pickTrackingForDb, resolveMarketingCampaignId, toSlug } from '../utils/attribution.js';
+import { campaignVisitKey, extractTrackingFromBody, extractVisitIdentityFromRequest, pickTrackingForDb, resolveMarketingCampaignId, toSlug } from '../utils/attribution.js';
 import { toCopAmountFromPayment } from '../utils/paymentCurrency.js';
 import { createRegistrationTimeseriesHandler } from './registrationMetrics.controller.js';
+import { createCommerceHandler } from './commerceMetrics.controller.js';
+import { getCommerceContext } from '../utils/commerce.js';
+import { archiveSearchBatch } from '../services/searchRetention.service.js';
 import { isAdminUser } from '../utils/paymentAttempts.js';
 
 const prisma = new PrismaClient();
@@ -131,6 +134,11 @@ function hashIpAddress(rawIp) {
   return crypto.createHash('sha256').update(`${SITE_VISIT_IP_HASH_SALT}|${ip}`).digest('hex').slice(0, 64)
 }
 
+export const recordCommerceEvents = createCommerceHandler(prisma, {
+  getCommerceContext, isAllowedTrackingHost,
+  ipKey: req => hashIpAddress(req.headers['x-real-ip'] || req.ip || req.socket?.remoteAddress),
+})
+
 function cleanupSiteVisitGuard(nowMs) {
   if (nowMs - siteVisitGuardState.lastCleanupMs < 60 * 1000) return
   siteVisitGuardState.lastCleanupMs = nowMs
@@ -209,22 +217,9 @@ async function maybeCleanupSearchEvents() {
     searchCleanupState.lastRunMs = now
 
     const cutoff = new Date(now - SEARCH_EVENTS_RETENTION_DAYS * 24 * 60 * 60 * 1000)
-    await prisma.searchEvent.deleteMany({ where: { createdAt: { lt: cutoff } } })
-
-    const total = await prisma.searchEvent.count()
-    if (total <= SEARCH_EVENTS_MAX) return
-
-    // Borrar los más antiguos por batches
-    const toDelete = await prisma.searchEvent.findMany({
-      select: { id: true },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      skip: SEARCH_EVENTS_MAX,
-      take: Math.min(5000, Math.max(1000, total - SEARCH_EVENTS_MAX)),
-    })
-    const ids = toDelete.map((r) => r.id)
-    if (ids.length) await prisma.searchEvent.deleteMany({ where: { id: { in: ids } } })
+    await archiveSearchBatch(prisma, cutoff, SEARCH_EVENTS_MAX)
   } catch (e) {
-    console.warn('maybeCleanupSearchEvents warn', e?.message || e)
+    console.warn('maybeCleanupSearchEvents warn', e?.code || 'failed')
   }
 }
 
@@ -651,8 +646,10 @@ export async function recordSearchEvent(req, res) {
     const rc = Number(resultCount)
     const safeResultCount = Number.isFinite(rc) && rc >= 0 ? rc : 0
 
+    const { journeyId, sessionId } = getCommerceContext(req)
     const created = await prisma.searchEvent.create({
       data: {
+        journeyId, sessionId,
         userId: userId || null,
         queryOriginal: original.slice(0, 512),
         queryNorm: norm.slice(0, 191),
@@ -713,9 +710,9 @@ export async function recordCampaignVisit(req, res) {
       return res.status(200).json({ ok: true, ignored: true, reason: 'rate_limited' })
     }
 
-    // 4. Deduplicar por ventana de tiempo (15s)
+    // 4. Deduplicar solo los contactos de la misma campaña y fuente.
     const identityKey = sessionId || anonId || ipHash || 'anonymous'
-    const dedupeKey = `campaign|${identityKey}|${marketingCampaignId || 'none'}`
+    const dedupeKey = campaignVisitKey(identityKey, marketingCampaignId, trackingDb)
     if (isDuplicateSiteVisit(dedupeKey, nowMs)) {
       return res.status(200).json({ ok: true, ignored: true, reason: 'duplicate_window' })
     }

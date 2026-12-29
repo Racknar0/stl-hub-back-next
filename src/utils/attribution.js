@@ -103,6 +103,15 @@ export const pickTrackingForDb = (tracking) => {
   };
 };
 
+// Aunque no exista una campaña de pago, dos reels o fuentes distintos de la
+// misma sesión son dos contactos. Los reintentos del mismo contacto sí coinciden.
+export function campaignVisitKey(identity, marketingCampaignId, trackingDb) {
+  return JSON.stringify([
+    'campaign', identity, marketingCampaignId || null,
+    trackingDb.utmCampaign || null, toSlug(trackingDb.utmSource), toSlug(trackingDb.utmMedium),
+  ]);
+}
+
 const parseCookieHeader = (cookieHeader) => {
   const source = String(cookieHeader || '').trim();
   if (!source) return {};

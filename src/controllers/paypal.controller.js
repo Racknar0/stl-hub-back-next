@@ -17,6 +17,7 @@ import {
     createPaymentAttempt,
     findAttemptBy,
     findOwnedAttempt,
+    missingAttemptContext,
     updateAttempt,
 } from '../utils/paymentAttempts.js';
 
@@ -134,6 +135,7 @@ async function createPayPalOrder(req, res) {
 
         attempt = await updateAttempt(prisma, attempt, {
             status: 'CHECKOUT_CREATED',
+            ...missingAttemptContext(attempt, req),
             externalCheckoutId: response.result.id,
             amount: Number.parseFloat(selectedPlan.price) || undefined,
             currency: String(selectedPlan.currency || 'USD').toUpperCase(),
@@ -308,6 +310,9 @@ async function capturePayPalOrder(req, res) {
                 }
             });
 
+            // El pago ya existe, incluso si después falla la activación.
+            await updateAttempt(prisma, attempt, { paymentId: newPayment.id, ...missingAttemptContext(attempt, req) });
+
             // 4. ACTUALIZAR la suscripción del usuario
             const userSubscription = await prisma.subscription.findFirst({
                 where: { userId: parsedUserId },
@@ -337,7 +342,6 @@ async function capturePayPalOrder(req, res) {
             });
 
             console.log(`Pago ${newPayment.id} guardado y suscripción actualizada para el usuario ${userId}.`);
-            await updateAttempt(prisma, attempt, { paymentId: newPayment.id });
 
             // --- Envío de correos ---
             try {
