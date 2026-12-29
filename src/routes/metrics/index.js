@@ -13,6 +13,7 @@ import { requireAuth, requireAdmin } from '../../middlewares/auth.js'
 import { getFreebieRollTimeseries } from '../../controllers/freebieMetrics.controller.js'
 import { getShortLinkClicksTimeseries } from '../../controllers/shortLinkMetrics.controller.js'
 import { expenses } from '../../controllers/expenses.controller.js'
+import { commerceReport } from '../../controllers/commerceReports.controller.js'
 
 const router = express.Router()
 
@@ -26,6 +27,7 @@ router.post('/plan-click', recordPlanClick)
 
 // El resto de endpoints de métricas son administrativos
 router.use(requireAuth, requireAdmin)
+router.get('/commerce', commerceReport)
 
 router.get('/uploads', getUploadsMetrics)
 router.get('/vps-memory', getVpsMemoryMetrics)

@@ -1,0 +1,237 @@
+import { toCopAmountFromPayment } from '../utils/paymentCurrency.js'
+
+const DAY = 86400000
+const QA_ASSET = 2147483647
+const MAX_GROUPS = 10000
+const MAX_OUTPUT = 500
+const MAX_PAYMENTS = 500
+const MAX_DOWNLOADS = 25000
+const interval = (gte, lt) => ({ gte, lt })
+const localDay = date => new Date(date.getTime() - 5 * 3600000)
+const validAsset = id => Number.isInteger(id) && id > 0 && id < QA_ASSET
+
+// Un pago solo puede quedar en una de tres categorías. Los indicios no suman ingresos atribuidos.
+export function classifySales(payments, attempts, downloads) {
+  const linked = new Map()
+  const byUser = new Map()
+  const sales = new Map()
+  for (const a of attempts) {
+    if (!linked.has(a.paymentId)) linked.set(a.paymentId, [])
+    linked.get(a.paymentId).push(a)
+  }
+  for (const p of payments) {
+    if (sales.has(p.id)) continue
+    const approved = (linked.get(p.id) || []).filter(a => a.userId === p.userId && a.status === 'APPROVED')
+    const intents = new Set(approved.map(a => a.intentAssetId).filter(validAsset))
+    const intent = intents.size === 1 ? [...intents][0] : null
+    const sale = {
+      assetId: intent, userId: p.userId, at: +(approved[0]?.paidAt || p.createdAt),
+      type: intent ? 'direct' : 'unknown', cop: toCopAmountFromPayment(p),
+    }
+    sales.set(p.id, sale)
+    if (!byUser.has(p.userId)) byUser.set(p.userId, [])
+    byUser.get(p.userId).push(sale)
+  }
+  for (const list of byUser.values()) list.sort((a, b) => b.at - a.at)
+  // Ventana de 24 h. No reaprovechar la misma solicitud para dos compras próximas.
+  for (const d of downloads) {
+    const latest = byUser.get(d.userId)?.find(s => +d.downloadedAt >= s.at)
+    if (latest?.type !== 'unknown' || +d.downloadedAt - latest.at >= DAY || !validAsset(d.assetId)) continue
+    latest.type = 'inferred'
+    latest.assetId = d.assetId
+  }
+  return [...sales.values()]
+}
+
+async function salesFor(prisma, range) {
+  const payments = await prisma.payment.findMany({
+    where: { status: 'COMPLETED', createdAt: interval(range.start, range.end) },
+    select: { id: true, createdAt: true, userId: true, amount: true, currency: true, rawResponse: true },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: MAX_PAYMENTS + 1,
+  })
+  if (!payments.length) return { sales: [], partial: false }
+  const selected = payments.slice(0, MAX_PAYMENTS)
+  const [attempts, downloads] = await Promise.all([
+    prisma.paymentAttempt.findMany({
+      where: { paymentId: { in: selected.map(p => p.id) }, status: 'APPROVED' },
+      select: { paymentId: true, intentAssetId: true, status: true, paidAt: true, userId: true },
+      orderBy: { id: 'desc' },
+    }),
+    prisma.downloadHistory.findMany({
+      where: {
+        userId: { in: [...new Set(selected.map(p => p.userId))] },
+        downloadedAt: interval(range.start, new Date(+range.end + DAY)),
+      },
+      select: { userId: true, assetId: true, downloadedAt: true },
+      orderBy: [{ downloadedAt: 'asc' }, { id: 'asc' }], take: MAX_DOWNLOADS + 1,
+    }),
+  ])
+  return {
+    sales: classifySales(selected, attempts, downloads.slice(0, MAX_DOWNLOADS)),
+    partial: payments.length > MAX_PAYMENTS || downloads.length > MAX_DOWNLOADS,
+  }
+}
+
+function cover(images) {
+  try {
+    const parsed = typeof images === 'string' ? JSON.parse(images) : images
+    const first = Array.isArray(parsed) ? parsed[0] : null
+    return typeof first === 'string' ? first : null
+  } catch { return null }
+}
+
+const signals = {
+  model_view: 'views', download_click: 'clicks', premium_blocked: 'blocked',
+  model_impression: 'impressions', premium_offer_click: 'offers',
+}
+
+async function models(prisma, range) {
+  const [events, requests, attribution] = await Promise.all([
+    prisma.commerceEvent.groupBy({
+      by: ['assetId', 'eventName'],
+      where: {
+        occurredAt: interval(range.start, range.end), assetId: { gt: 0, lt: QA_ASSET },
+        eventName: { in: Object.keys(signals) },
+      },
+      _count: { id: true }, orderBy: { _count: { id: 'desc' } }, take: MAX_GROUPS + 1,
+    }),
+    prisma.downloadHistory.groupBy({
+      by: ['assetId'], where: { downloadedAt: interval(range.start, range.end) },
+      _count: { id: true }, orderBy: { _count: { id: 'desc' } }, take: MAX_GROUPS + 1,
+    }),
+    salesFor(prisma, range),
+  ])
+  const map = new Map()
+  const get = id => {
+    if (!map.has(id)) map.set(id, {
+      id, impressions: 0, views: 0, clicks: 0, blocked: 0, offers: 0, requests: 0,
+      direct: 0, inferred: 0, cop: 0, buyers: new Set(),
+    })
+    return map.get(id)
+  }
+  for (const e of events) get(e.assetId)[signals[e.eventName]] = e._count.id
+  for (const d of requests) if (validAsset(d.assetId)) get(d.assetId).requests = d._count.id
+  const totals = { direct: 0, inferred: 0, unknown: 0, cop: 0, blocked: 0 }
+  for (const sale of attribution.sales) {
+    totals[sale.type]++
+    if (!sale.assetId) continue
+    const row = get(sale.assetId)
+    row[sale.type]++
+    if (sale.type === 'direct') {
+      row.buyers.add(sale.userId)
+      row.cop += sale.cop
+      totals.cop += sale.cop
+    }
+  }
+  const rows = [...map.values()]
+  totals.blocked = rows.reduce((sum, row) => sum + row.blocked, 0)
+  rows.sort((a, b) => b.direct - a.direct || b.inferred - a.inferred || b.blocked - a.blocked ||
+    b.clicks - a.clicks || b.requests - a.requests || b.views - a.views || b.impressions - a.impressions || a.id - b.id)
+  const top = rows.slice(0, MAX_OUTPUT)
+  const assets = top.length ? await prisma.asset.findMany({
+    where: { id: { in: top.map(row => row.id) } },
+    select: { id: true, title: true, titleEn: true, slug: true, status: true, images: true },
+  }) : []
+  const info = new Map(assets.map(a => [a.id, a]))
+  return {
+    totals, count: rows.length, partial: attribution.partial || events.length > MAX_GROUPS || requests.length > MAX_GROUPS,
+    rows: top.map(row => {
+      const asset = info.get(row.id)
+      return { ...row, buyers: row.buyers.size, title: asset?.title, titleEn: asset?.titleEn,
+        slug: asset?.status === 'PUBLISHED' ? asset.slug : null, image: cover(asset?.images) }
+    }),
+  }
+}
+
+// Misma instantánea para no duplicar búsquedas si se archivan durante una lectura.
+function queries(prisma, start, end) {
+  const createdAt = interval(start, end)
+  const options = { by: ['queryNormNoAccents'], _count: { id: true },
+    orderBy: { _count: { id: 'desc' } }, take: MAX_GROUPS + 1 }
+  return [
+    prisma.searchEvent.groupBy({ ...options, where: { createdAt }, _sum: { clickCount: true } }),
+    prisma.searchEvent.groupBy({ ...options, where: { createdAt, resultCount: 0 } }),
+    prisma.searchDaily.groupBy({
+      by: ['queryNorm'], where: { day: interval(localDay(start), localDay(end)) },
+      _sum: { searches: true, emptyCount: true, clickCount: true },
+      orderBy: { _sum: { searches: 'desc' } }, take: MAX_GROUPS + 1,
+    }),
+  ]
+}
+
+function safeTerm(term) {
+  return term && term !== '[omitida]' && term.length <= 80 &&
+    !/@|:\/|www\.|[a-z0-9]{32,}/i.test(term) && term.replace(/\D/g, '').length < 7
+}
+
+export function combineDemand(current, previous) {
+  const rows = new Map()
+  const totals = { searches: 0, empty: 0, clicks: 0, previous: 0 }
+  for (const [batches, prior] of [[current, false], [previous, true]]) {
+    for (let i = 0; i < batches.length; i++) {
+      for (const item of batches[i]) {
+        const term = item.queryNormNoAccents || item.queryNorm
+        const searches = i === 0 ? item._count.id : i === 2 ? item._sum.searches : 0
+        const clicks = item._sum?.clickCount || 0
+        const empty = i === 1 ? item._count.id : item._sum?.emptyCount || 0
+        if (prior) totals.previous += searches
+        else {
+          totals.searches += searches
+          totals.empty += empty
+          totals.clicks += clicks
+        }
+        if (!safeTerm(term) || (prior && !rows.has(term))) continue
+        const row = rows.get(term) || { term, searches: 0, empty: 0, clicks: 0, previous: 0 }
+        if (prior) row.previous += searches
+        else {
+          row.searches += searches
+          row.empty += empty
+          row.clicks += clicks
+        }
+        rows.set(term, row)
+      }
+    }
+  }
+  const all = [...rows.values()].map(row => ({ ...row, change: row.searches - row.previous }))
+  all.sort((a, b) => b.searches - a.searches || b.clicks - a.clicks || a.term.localeCompare(b.term))
+  // Preservar incluso términos de baja frecuencia cuando no hubo coincidencias.
+  const retained = new Set([...all.filter(row => row.empty).slice(0, 150), ...all.slice(0, MAX_OUTPUT)])
+  return {
+    totals, count: all.length, rows: [...retained].sort((a, b) => b.searches - a.searches),
+    partial: [...current, ...previous].some(list => list.length > MAX_GROUPS),
+  }
+}
+
+// Pistas sobre personajes y temas. Un modelo puede pertenecer a varias etiquetas.
+async function clickedTopics(prisma, range) {
+  const ranked = await prisma.searchClick.groupBy({
+    by: ['assetId'], where: { createdAt: interval(range.start, range.end) },
+    _count: { id: true }, orderBy: { _count: { id: 'desc' } }, take: 500,
+  })
+  if (!ranked.length) return []
+  const counts = new Map(ranked.map(row => [row.assetId, row._count.id]))
+  const assets = await prisma.asset.findMany({
+    where: { id: { in: [...counts.keys()] }, status: 'PUBLISHED' },
+    select: { id: true, tags: { select: { name: true, nameEn: true, slug: true } } },
+  })
+  const topics = new Map()
+  for (const asset of assets) {
+    for (const tag of asset.tags) {
+      const topic = topics.get(tag.slug) || { ...tag, clicks: 0, models: 0 }
+      topic.clicks += counts.get(asset.id)
+      topic.models++
+      topics.set(tag.slug, topic)
+    }
+  }
+  return [...topics.values()].sort((a, b) => b.clicks - a.clicks || b.models - a.models).slice(0, 8)
+}
+
+export async function getCatalog(prisma, range, tab) {
+  if (tab === 'models') return models(prisma, range)
+  if (tab !== 'demand') throw new Error('Unknown catalog report')
+  const groups = await prisma.$transaction([
+    ...queries(prisma, range.start, range.end), ...queries(prisma, range.prevStart, range.start),
+  ], { isolationLevel: 'RepeatableRead' })
+  const topics = await clickedTopics(prisma, range)
+  return { ...combineDemand(groups.slice(0, 3), groups.slice(3)), topics }
+}

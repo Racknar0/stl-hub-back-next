@@ -1,0 +1,98 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { classifySales, combineDemand, getCatalog } from '../src/services/commerceCatalog.service.js'
+
+const range = {
+  prevStart: new Date('2026-11-01T05:00Z'), start: new Date('2026-12-01T05:00Z'), end: new Date('2026-12-31T05:00Z'),
+}
+const p = {
+  id: 1, userId: 12, createdAt: new Date('2026-12-04T01:00Z'), amount: 7, currency: 'USD',
+  rawResponse: { stlHubCurrency: { amountCop: 26500 } },
+}
+const attempt = { paymentId: 1, status: 'APPROVED', userId: 12, intentAssetId: 22 }
+const link = { userId: 12, downloadedAt: new Date('2026-12-04T01:04Z'), assetId: 52 }
+
+test('catálogo deduplica pagos y privilegia el interés del intento aprobado', () => {
+  const [sale, extra] = classifySales([p, p], [attempt, attempt], [link])
+  assert.equal(extra, undefined)
+  assert.equal(sale.assetId, 22)
+  assert.equal(sale.type, 'direct')
+  assert.equal(sale.cop, 26500)
+})
+
+test('catálogo limita el indicio a la primera solicitud dentro de las 24 h tras el pago', () => {
+  const invalid = [{ ...attempt, userId: 99 }, { ...attempt, status: 'CANCELLED' }]
+  const before = { ...link, downloadedAt: new Date(+p.createdAt - 1), assetId: 1 }
+  const after = { ...link, downloadedAt: new Date(+p.createdAt + 86400000) }
+  const [sale] = classifySales([p], invalid, [before, link, { ...link, assetId: 2 }])
+  assert.equal(sale.type, 'inferred')
+  assert.equal(sale.assetId, 52)
+  assert.equal(classifySales([p], invalid, [before, after])[0].type, 'unknown')
+  const renewed = { ...p, id: 3, createdAt: new Date(+p.createdAt + 120000) }
+  assert.deepEqual(classifySales([p, renewed], [], [link]).map(r => r.type), ['unknown', 'inferred'])
+})
+
+test('catálogo separa las estimaciones y limita la salida a datos comerciales', async () => {
+  const prisma = {
+    commerceEvent: { groupBy: async ({ where }) => {
+      assert.equal(where.assetId.lt, 2147483647)
+      return [{ assetId: 22, eventName: 'premium_blocked', _count: { id: 4 } }]
+    } },
+    payment: { findMany: async () => [p, { ...p, userId: 18, id: 5 }] },
+    paymentAttempt: { findMany: async () => [attempt] },
+    downloadHistory: {
+      groupBy: async () => [{ assetId: 52, _count: { id: 7 } }],
+      findMany: async () => [{ ...link, userId: 18 }],
+    },
+    asset: { findMany: async () => [{ id: 22, status: 'PUBLISHED', slug: 'phone', images: '["x.jpg"]' }] },
+  }
+  const result = await getCatalog(prisma, range, 'models')
+  assert.deepEqual(result.totals, { direct: 1, inferred: 1, unknown: 0, cop: 26500, blocked: 4 })
+  assert.equal(result.rows[0].image, 'x.jpg')
+  assert.equal(result.rows[0].buyers, 1)
+  assert.equal(result.rows[1].requests, 7)
+  assert.equal(result.rows[1].cop, 0)
+  assert.doesNotMatch(JSON.stringify(result), /userId|rawResponse/)
+})
+
+test('demanda suma el archivo y las consultas recientes manteniendo la tendencia y ocultando términos sensibles', () => {
+  const raw = { queryNormNoAccents: 'soporte', _count: { id: 3 }, _sum: { clickCount: 2 } }
+  const zero = { queryNormNoAccents: 'soporte', _count: { id: 1 } }
+  const archive = { queryNorm: 'soporte', _sum: { searches: 4, emptyCount: 2, clickCount: 3 } }
+  const summary = combineDemand([[raw], [zero], [archive, { ...archive, queryNorm: 'x@example.org' }]], [[], [], [archive]])
+  assert.deepEqual(summary.rows, [{ term: 'soporte', searches: 7, empty: 3, clicks: 5, previous: 4, change: 3 }])
+  assert.deepEqual(summary.totals, { searches: 11, clicks: 8, empty: 5, previous: 4 })
+})
+
+test('demanda respeta límites exclusivos en día de Colombia y períodos vacíos', async () => {
+  const windows = []
+  const prisma = {
+    searchEvent: { groupBy: () => [] },
+    searchClick: { groupBy: () => [] },
+    searchDaily: { groupBy: ({ where }) => { windows.push(where.day); return [] } },
+    $transaction: async batches => batches,
+  }
+  const report = await getCatalog(prisma, range, 'demand')
+  assert.equal(windows[0].gte.toISOString(), '2026-12-01T00:00:00.000Z')
+  assert.equal(windows[0].lt.toISOString(), '2026-12-31T00:00:00.000Z')
+  assert.deepEqual(windows[1].lt, windows[0].gte)
+  assert.deepEqual(report.rows, [])
+  assert.equal(report.totals.searches, 0)
+})
+
+test('demanda agrupa temas por clics sin convertir etiquetas compartidas en consultas adicionales', async () => {
+  const tag = { name: 'Piezas', nameEn: 'Parts', slug: 'piezas' }
+  const prisma = {
+    searchEvent: { groupBy: () => [] },
+    searchDaily: { groupBy: () => [] },
+    searchClick: { groupBy: async () => [{ assetId: 12, _count: { id: 7 } }, { assetId: 23, _count: { id: 1 } }] },
+    asset: { findMany: async () => [
+      { id: 12, tags: [tag, { ...tag, slug: 'miniatura' }] },
+      { id: 23, tags: [tag] },
+    ] },
+    $transaction: async batches => batches,
+  }
+  const result = await getCatalog(prisma, range, 'demand')
+  assert.equal(result.totals.searches, 0)
+  assert.deepEqual(result.topics[0], { ...tag, clicks: 8, models: 2 })
+})
