@@ -64,18 +64,31 @@ function intersects(a, b) {
     a.top < b.top + b.height && b.top < a.top + a.height
 }
 
-export async function blurBatchQrImage(input, { width, height, findings }) {
-  const approved = findings.filter(finding => finding.decision === 'blur')
-  const uniqueBoxes = new Map(approved.map(({ box }) => [[box.left, box.top, box.width, box.height].join(','), box]))
-  const regions = [...uniqueBoxes.values()].map((box) => {
-    const pad = Math.max(8, Math.ceil(Math.max(box.width, box.height) * 0.18))
+export function blurRegions({ width, height, findings }) {
+  const unique = new Map()
+  for (const f of findings) {
+    if (f.decision !== 'blur') continue
+    const box = f.manualBox || f.box
+    const key = [box.left, box.top, box.width, box.height].join(',')
+    if (!unique.has(key) || f.kind !== 'text') unique.set(key, { box, kind: f.kind })
+  }
+  const regions = [...unique.values()].map(({box, kind}) => {
+    // En un enlace horizontal el margen depende de la altura de la letra, no del largo del enlace.
+    const pad = kind === 'text' ? Math.max(2, Math.min(6, Math.ceil(Math.min(box.width, box.height) * 0.08)))
+      : Math.max(8, Math.ceil(Math.max(box.width, box.height) * 0.18))
     return boundedBox([
       { x: box.left - pad, y: box.top - pad },
       { x: box.left + box.width + pad, y: box.top + box.height + pad },
     ], 1, 1, width, height)
   })
-  if (!regions.length) return null
   if (regions.some(region => !region)) throw new Error('La zona a desenfocar no es válida')
+  return regions
+}
+
+export async function blurBatchQrImage(input, { width, height, findings }) {
+  const approved = findings.filter(finding => finding.decision === 'blur')
+  const regions = blurRegions({ width, height, findings })
+  if (!regions.length) return null
 
   const verificationRegions = [
     ...regions,

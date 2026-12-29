@@ -2,6 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { inspectBatchPhotoImage } from './batchPhotoOcr.service.js';
+import { blurBatchQrImage } from './batchQrDetector.service.js';
+import { linkText, planPhotoReview, riskFor } from './batchPhotoPolicy.js';
 
 const uploadsRoot = path.resolve('uploads');
 const dataDir = path.resolve('tmp', 'batch-qr');
@@ -70,13 +72,21 @@ async function readSidecar(id) {
   }
 }
 
-async function writeSidecar(id, data) {
+async function writeSidecar(id, data, expected) {
   await fs.promises.mkdir(dataDir, { recursive: true });
   const target = fileFor(id);
   const temp = target + '.' + crypto.randomUUID() + '.tmp';
   try {
     await fs.promises.writeFile(temp, JSON.stringify(data), { encoding: 'utf8', flag: 'wx' });
-    await fs.promises.rename(temp, target);
+    const lock = target + '.lock';
+    const fd = await fs.promises.open(lock, 'wx');
+    try {
+      if (expected && JSON.stringify(await readSidecar(id)) !== expected) throw Error('La revisión cambió. Vuelve a cargarla.');
+      await fs.promises.rename(temp, target);
+    } finally {
+      await fd.close();
+      await fs.promises.unlink(lock);
+    }
   } finally {
     await fs.promises.unlink(temp).catch(() => {});
   }
@@ -139,6 +149,8 @@ function publicReview(record, status = null) {
     pending, corrected, images, pendingHandles,
     exclusions: record?.exclusions || [],
     textScanned: record?.textScanned === true,
+    cover: record?.cover || null,
+    codexPhoto: record?.codexPhoto || null,
   };
   if (record?.error) result.error = record.error;
   return result;
@@ -148,7 +160,7 @@ async function recordIsCurrent(record, paths, checkHash = false) {
   if (!samePaths(record, paths) || record.error) return false;
   for (const image of record.images) {
     if (!Array.isArray(image.findings) ||
-        image.findings.some((finding) => finding.kind === 'decoded' && finding.decision !== 'blur')) return false;
+        image.findings.some((finding) => finding.kind === 'decoded' && !['blur', null].includes(finding.decision))) return false;
     const { fingerprint } = await sourceInfo(image.path, checkHash);
     if (fingerprint.size !== image.fingerprint?.size || fingerprint.mtimeMs !== image.fingerprint?.mtimeMs ||
         (checkHash && fingerprint.sha256 !== image.fingerprint?.sha256)) return false;
@@ -186,13 +198,20 @@ function pump() {
             if (finding.kind === 'text') signature.push(finding.text);
             const id = crypto.createHash('sha256').update(JSON.stringify(signature)).digest('hex').slice(0, 24);
             const prior = old?.findings?.find((entry) => entry.id === id);
-            const decision = finding.kind === 'decoded' ? 'blur' : (prior?.decision ?? null);
+            const decision = finding.kind === 'decoded' && !prior ? 'blur' : (prior?.decision ?? null);
             const manualBox = validBox(prior?.manualBox, inspected.width, inspected.height) ? prior.manualBox : undefined;
             return { ...finding, id, decision, manualBox };
           });
-          images.push({ path: relative, width: inspected.width, height: inspected.height, fingerprint: first.fingerprint, findings });
+          const image = { path: relative, width: inspected.width, height: inspected.height, fingerprint: first.fingerprint, findings };
+          if (riskFor(image, paths.length === 1)) {
+            for (const f of findings) {
+              if (f.kind === 'decoded' && !old?.findings?.some(prev => prev.id === f.id)) f.decision = null;
+            }
+          }
+          images.push(image);
         }
-        await writeSidecar(job.id, { version: 1, itemId: job.id, required: previous?.required === true, exclusions: previous?.exclusions, textScanned: true, images });
+        await writeSidecar(job.id, { version: 1, itemId: job.id, required: previous?.required === true, exclusions: previous?.exclusions,
+          cover: paths.includes(previous?.cover) ? previous.cover : null, textScanned: true, images });
       } catch (error) {
         await writeSidecar(job.id, { version: 1, itemId: job.id, required: previous?.required === true, exclusions: previous?.exclusions,
           textScanned: previous?.textScanned, images: previous?.images || [], requestedPaths: paths, error: String(error?.message || error) });
@@ -238,8 +257,8 @@ export async function getBatchQrReview(item) {
   return inspectSaved(item);
 }
 
-function summarizeReview({ status, pending, corrected, exclusions, pendingHandles }) {
-  return { status, pending, corrected, pendingHandles, excludedPaths: exclusions.map((image) => image.path) };
+function summarizeReview({ status, pending, corrected, exclusions, pendingHandles, codexPhoto, cover }) {
+  return { status, pending, corrected, pendingHandles, codexPhoto, cover, excludedPaths: exclusions.map((image) => image.path) };
 }
 
 export async function getBatchQrReviewSummary(item) {
@@ -342,13 +361,47 @@ async function editBatchQrRecord(item, assertEditable, edit) {
         !await recordIsCurrent(record, visiblePaths(paths, record), true)) {
       throw new Error('La revisión cambió; vuelve a cargarla');
     }
-    const changed = edit(record);
+    const expected = JSON.stringify(record);
+    const changed = await edit(record);
     if (changed) {
       await assertEditable?.();
-      await writeSidecar(id, record);
+      await writeSidecar(id, record, expected);
     }
     return { changed, review: publicReview(record) };
   });
+}
+
+export async function selectBatchCover(item, photo, assertEditable) {
+  const { review } = await editBatchQrRecord(item, assertEditable, record => {
+    if (!record.images.some(image => image.path === photo)) throw Error('Portada no disponible');
+    record.cover = photo;
+    return true;
+  });
+  return review;
+}
+
+export async function codexPhotoReview(item, { token, overrides, preview }, assertEditable) {
+  let digest;
+  const { review } = await editBatchQrRecord(item, assertEditable, async record => {
+    const original = JSON.stringify(record);
+    digest = crypto.createHash('sha256').update(JSON.stringify([record, overrides || {}])).digest('hex');
+    if (!preview && token !== digest) throw Error('Cambió la revisión. Repite la vista previa.');
+    if (!record.textScanned) throw Error('Falta escanear el texto');
+    planPhotoReview(record, overrides);
+    for (const image of record.images) {
+      if (!image.findings.some(f => f.decision === 'blur')) continue;
+      const { full } = await sourceInfo(image.path, true);
+      const buffer = await blurBatchQrImage(full, publicReview({images:[image]}).images[0]);
+      if (buffer && preview) await preview(image.path, buffer);
+    }
+    if (!preview) {
+      const latest = await readSidecar(item.id);
+      if (JSON.stringify(latest) !== original ||
+          !await recordIsCurrent(latest, visiblePaths(validateItem(item).paths, latest), true)) throw Error('Fotos modificadas');
+    }
+    return !preview;
+  });
+  return { review, token: digest };
 }
 
 export async function decideBatchQrFinding(item, body, assertEditable) {
@@ -394,22 +447,26 @@ export async function decideBatchQrFinding(item, body, assertEditable) {
 export async function approveBatchQrHandle(items, rawHandle, assertEditable) {
   const handle = normalizeBatchQrHandle(rawHandle);
   if (!handle) throw new Error('Nombre de Telegram inválido');
-  return approveMatchingBatchQrFindings(items, assertEditable, (finding) => pendingHandle(finding) === handle);
+  return approveMatchingBatchQrFindings(items, assertEditable, (finding) => pendingHandle(finding) === handle, true);
 }
 
 export async function approveAllPendingBatchQrFindings(items, assertEditable) {
   return approveMatchingBatchQrFindings(items, assertEditable, () => true);
 }
 
-async function approveMatchingBatchQrFindings(items, assertEditable, matchesFinding) {
+async function approveMatchingBatchQrFindings(items, assertEditable, matchesFinding, explicitHandle = false) {
   const approved = [];
   const skipped = [];
   let count = 0;
   for (const item of items) {
     try {
       const { changed, review } = await editBatchQrRecord(item, () => assertEditable(item.id), (record) => {
-        const matches = record.images.flatMap((image) =>
-          image.findings.filter((finding) => finding.decision == null && matchesFinding(finding)));
+        const matches = record.images.flatMap((image) => {
+          const candidates = image.findings.filter(f => f.decision == null && matchesFinding(f));
+          const projected = image.findings.map(f => candidates.includes(f) ? { ...f, decision: 'blur' } : f);
+          if (record.codexPhoto?.reason || riskFor({ ...image, findings:projected }, record.images.length === 1)) return [];
+          return candidates.filter(f => explicitHandle || f.kind === 'decoded' || linkText(f));
+        });
         for (const finding of matches) finding.decision = 'blur';
         return matches.length;
       });
@@ -432,6 +489,7 @@ export async function excludeBatchGalleryImage(item, imagePath, assertEditable) 
     const record = await readSidecar(id);
     const exclusions = record?.exclusions || [];
     if (exclusions.some((image) => image.path === relative)) return;
+    if (visiblePaths(paths, record).length <= 1) throw Error('Conserva al menos una foto');
 
     const source = await sourceInfo(relative, true).catch((error) => {
       if (error.code === 'ENOENT') return null;
@@ -443,6 +501,8 @@ export async function excludeBatchGalleryImage(item, imagePath, assertEditable) 
       itemId: id,
       required: record?.required === true,
       exclusions: [...exclusions, { path: relative, sha256: source?.fingerprint.sha256 }],
+      cover: record?.cover === relative ? null : record?.cover,
+      codexPhoto: record?.codexPhoto,
       textScanned: record?.textScanned,
       rescanRequested: record?.rescanRequested,
       images: (record?.images || []).filter((image) => image.path !== relative),

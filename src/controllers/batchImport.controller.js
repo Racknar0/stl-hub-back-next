@@ -7,6 +7,8 @@ import { buildBatchScanRequestData } from '../helpers/batchAi/buildBatchScanRequ
 import { callGoogleBatchScan } from '../helpers/batchAi/callGoogleBatchScan.js';
 import { extractArchiveWithFallback, isUnsupportedArchiveMethodError } from '../utils/archiveExtractor.js';
 import sharp from 'sharp';
+import { coverFirst } from '../services/batchPhotoPolicy.js';
+import { selectBatchCover } from '../services/batchQrReview.service.js';
 import { readReviews, changeReviews, recordDecision, blockedByCodex, cleanupReviews } from '../services/batchCodex.service.js';
 import { collectFolderStats, newBatchPhotos } from '../services/batchFolderScan.service.js';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
@@ -1293,7 +1295,7 @@ export const getBatchQueue = async (req, res) => {
       const images = excluded.size && Array.isArray(item.images)
         ? item.images.filter((image) => !excluded.has(normalizeBatchImagePath(image)))
         : item.images;
-      items.push({ ...item, images, qrReview, codex: reviews.items[item.id] ?? null });
+      items.push({ ...item, images: coverFirst(images, qrReview?.cover), qrReview, codex: reviews.items[item.id] ?? null });
     }
     return res.json({ success: true, items, codexHistory: reviews.history });
   } catch (error) {
@@ -1347,7 +1349,9 @@ export const decideBatchItemQr = async (req, res) => {
     if (!['DRAFT', 'FAILED', 'PENDING'].includes(item.status)) {
       return res.status(409).json({ success: false, message: 'El item no está disponible para revisión' });
     }
-    const review = await decideBatchQrFinding(item, req.body, () => assertBatchPhotoEditable(id));
+    const review = req.body?.action === 'cover'
+      ? await selectBatchCover(item, req.body.path, () => assertBatchPhotoEditable(id))
+      : await decideBatchQrFinding(item, req.body, () => assertBatchPhotoEditable(id));
     return res.json({ success: true, review });
   } catch (error) {
     return res.status(400).json({ success: false, message: error.message });

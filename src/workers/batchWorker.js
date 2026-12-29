@@ -33,6 +33,7 @@ import {
 } from '../utils/batchProxySwitch.js'
 import { inspectBatchQrImage, blurBatchQrImage } from '../services/batchQrDetector.service.js'
 import { inspectBatchPhotoImage } from '../services/batchPhotoOcr.service.js'
+import { coverFirst, riskFor } from '../services/batchPhotoPolicy.js'
 import { batchQrReviewRequired, getValidatedBatchQrReview, queueBatchQrReview } from '../services/batchQrReview.service.js'
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js'
 import { runCmd, attachAutoAcceptTerms, safeMkdir } from '../utils/megaCmd.js'
@@ -907,7 +908,8 @@ async function extractImages(folderPath, slug, item, qrReview) {
   const excludedHashes = new Set(excluded.map(image => image.sha256).filter(Boolean))
   const seenHashes = new Set()
   const images = []
-  for (const img of allImages) {
+  const preferred = qrReview?.cover && path.resolve(UPLOADS_DIR, qrReview.cover)
+  for (const img of coverFirst(allImages, preferred)) {
     const relative = path.relative(UPLOADS_DIR, img).split(path.sep).join('/')
     if (excludedPaths.has(relative)) continue
     const hash = getFileHash(img)
@@ -940,8 +942,9 @@ async function extractImages(folderPath, slug, item, qrReview) {
       }
       // Los lotes ya confirmados con el detector QR mantienen el análisis que aprobaron.
       const discovered = await (qrReview.textScanned ? inspectBatchPhotoImage : inspectBatchQrImage)(source)
-      if (discovered.findings.some(finding => finding.kind !== 'decoded')) lateFindings.push(relative)
       const findings = discovered.findings.map(finding => ({ ...finding, decision: 'blur' }))
+      if (findings.some(finding => finding.kind !== 'decoded') ||
+          riskFor({ ...discovered, findings }, images.length === 1)) lateFindings.push(relative)
       plans.set(file, { sha256, review: { ...discovered, findings } })
     }
 
