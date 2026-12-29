@@ -5,6 +5,7 @@ import {
   scanLocalDirectory, 
   getScanStatus, 
   getBatchQueue, 
+  decideCodexReview,
   getBatchItemQr,
   decideBatchItemQr,
   excludeBatchItemGalleryImage,
@@ -39,6 +40,7 @@ router.post('/precalculate-similars', requireAuth, requireAdmin, precalculateBat
 router.post('/precalculate-similars/stop', requireAuth, requireAdmin, stopPrecalculateBatchSimilars);
 router.get('/precalculate-similars/status', requireAuth, requireAdmin, getPrecalculateSimilarsStatus);
 router.get('/', requireAuth, requireAdmin, getBatchQueue);
+router.post('/items/:id/codex', requireAuth, requireAdmin, decideCodexReview);
 router.post('/items-bulk', requireAuth, requireAdmin, updateBatchItemsBulk);
 router.post('/photos/rescan', requireAuth, requireAdmin, rescanBatchItemPhotos);
 router.post('/photos/approve-handle', requireAuth, requireAdmin, approveBatchItemQrHandle);

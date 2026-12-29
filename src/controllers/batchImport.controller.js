@@ -7,6 +7,7 @@ import { buildBatchScanRequestData } from '../helpers/batchAi/buildBatchScanRequ
 import { callGoogleBatchScan } from '../helpers/batchAi/callGoogleBatchScan.js';
 import { extractArchiveWithFallback, isUnsupportedArchiveMethodError } from '../utils/archiveExtractor.js';
 import sharp from 'sharp';
+import { readReviews, changeReviews, recordDecision, blockedByCodex, cleanupReviews } from '../services/batchCodex.service.js';
 import { collectFolderStats, newBatchPhotos } from '../services/batchFolderScan.service.js';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
 import { batchAccountLimitMb, batchAccountFreeMb, isActiveBatchBackup } from '../utils/batchAccountCapacity.js';
@@ -1271,6 +1272,7 @@ export const getScanStatus = async (_req, res) => {
 // GET /api/batch-imports
 export const getBatchQueue = async (req, res) => {
   try {
+    const reviews = readReviews();
     const limitRaw = Number(req?.query?.limit);
     const take = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 5000) : undefined;
     const queue = await prisma.batchImportItem.findMany({
@@ -1291,9 +1293,9 @@ export const getBatchQueue = async (req, res) => {
       const images = excluded.size && Array.isArray(item.images)
         ? item.images.filter((image) => !excluded.has(normalizeBatchImagePath(image)))
         : item.images;
-      items.push({ ...item, images, qrReview });
+      items.push({ ...item, images, qrReview, codex: reviews.items[item.id] ?? null });
     }
-    return res.json({ success: true, items });
+    return res.json({ success: true, items, codexHistory: reviews.history });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
@@ -1629,6 +1631,29 @@ function withBatchQueueMutation(mutate) {
   return result;
 }
 
+function removeCodexReviews(ids) {
+  changeReviews(data => {
+    for (const id of ids) delete data.items[id];
+    cleanupReviews(data, new Set(Object.keys(data.items).map(Number)));
+  });
+}
+
+export const decideCodexReview = (req, res) => withBatchQueueMutation(async () => {
+  const id = Number(req.params.id);
+  const { action, version } = req.body || {};
+  if (!Number.isSafeInteger(id) || id <= 0 || !version || !['review', 'keep', 'discard'].includes(action)) {
+    return res.status(400).json({ success:false, message:'Decisión inválida' });
+  }
+  try {
+    const item = await prisma.batchImportItem.findUnique({ where:{ id }, select:{ status:true } });
+    if (item?.status !== 'DRAFT') return res.status(409).json({ success:false, message:'El borrador ya no está disponible.' });
+    const codex = changeReviews(data => recordDecision(data, id, action, version));
+    return res.json({ success:true, codex });
+  } catch (error) {
+    return res.status(409).json({ success:false, message:error.message });
+  }
+});
+
 // POST /api/batch-imports/confirm  — Confirmar items para Worker
 export const confirmBatchItems = (req, res) => {
   const stopVersion = batchStopVersion;
@@ -1653,6 +1678,10 @@ export const confirmBatchItems = (req, res) => {
         orderBy: { createdAt: 'asc' },
       });
       const candidates = items.filter((item) => item.targetAccount);
+      const reviews = readReviews();
+      if (candidates.some(item => blockedByCodex(reviews.items[item.id]))) {
+        return res.status(409).json({ success:false, message:'Hay dudosos o descartados de Codex. Actualiza el lote antes de subir.' });
+      }
       const blocked = await getBlockedBatchQrReviews(candidates);
       if (blocked.length) {
         return res.json({ success: true, confirmed: 0, confirmedIds: [], renamed: [], rejectedOverLimit: [], rejectedQrReview: blocked });
@@ -1893,6 +1922,7 @@ export const deleteBatchItem = async (req, res) => {
 
     // Borrar de BD
     await prisma.batchImportItem.delete({ where: { id: Number(id) } });
+    removeCodexReviews([Number(id)]);
 
     // Actualizar totalItems del batch padre
     const remaining = await prisma.batchImportItem.count({ where: { batchId: item.batchId } });
@@ -1913,6 +1943,7 @@ export const purgeAll = async (req, res) => {
     // 1. Borrar todos los items y batches de la BD
     const deletedItems = await prisma.batchImportItem.deleteMany({});
     const deletedBatches = await prisma.batchImport.deleteMany({});
+    changeReviews(data => cleanupReviews(data, new Set()));
 
     // 2. Vaciar las carpetas solicitadas del disco
     const UPLOADS_DIR = path.resolve('uploads');
@@ -1983,6 +2014,7 @@ export const purgeCompleted = async (req, res) => {
     await prisma.batchImportItem.deleteMany({
       where: { id: { in: completedItems.map((i) => i.id) } },
     });
+    removeCodexReviews(completedItems.map(item => item.id));
 
     for (const batchId of touchedBatchIds) {
       const remaining = await prisma.batchImportItem.count({ where: { batchId } });
