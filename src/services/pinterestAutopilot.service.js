@@ -11,6 +11,7 @@ import pinterestPublisherService from './pinterestPublisher.service.js';
 import { getTrendSuggestions, matchAssetsForKeyword } from './pinterestTrends.service.js';
 import { generatePinVariations } from './pinterestAi.service.js';
 import { findForbiddenKeyword } from '../utils/pinterestForbiddenWords.js';
+import { pinReserve } from '../utils/pinterestPublishing.js';
 import { transporter } from '../controllers/nodeMailerController.js';
 
 const prisma = new PrismaClient();
@@ -248,8 +249,7 @@ async function collectCandidates(quota, excluded) {
   }
 
   // Reserva para rellenar si algún tipo se queda corto (sin tendencias, sin Qdrant…)
-  const reserve = [];
-  for (const id of classicIds) if (!used.has(id)) { used.add(id); reserve.push({ assetId: id, keyword: null, type: 'classic' }); }
+  const reserve = pinReserve(classicIds, exploreIds, used);
 
   return { candidates, reserve, trendsSnapshot };
 }
@@ -419,12 +419,14 @@ export async function runAutopilot({ dryRun = false, trigger = 'manual' } = {}) 
       const assetById = new Map(assets.map(a => [a.id, a]));
 
       const approved = [];
+      let attempts = 0;
       const tryCandidate = async (cand, type) => {
         const asset = assetById.get(cand.assetId);
         if (!asset) return false;
         const label = asset.titleEn || asset.title;
         if (isFlaggedAsset(asset)) { summary.skipped.push({ assetId: asset.id, title: label, reason: 'palabra prohibida en el asset' }); return false; }
         try {
+          attempts++;
           const res = await prepareCandidate(cand, asset);
           if (res.status === 'ok') {
             approved.push({ type, keyword: cand.keyword, asset, imagePath: res.imagePath, copy: res.copy, category: asset.categories?.[0]?.name || 'General' });
@@ -446,9 +448,10 @@ export async function runAutopilot({ dryRun = false, trigger = 'manual' } = {}) 
           if (await tryCandidate(cand, type)) got += 1;
         }
       }
-      // Rellenar huecos con los sobrantes y la reserva de clásicos
+      // Una caída del generador no debe disparar decenas de solicitudes adicionales.
+      const limit = attempts + Math.max(30, (needed - approved.length) * 4);
       for (const cand of [...leftovers, ...reserve]) {
-        if (approved.length >= needed) break;
+        if (approved.length >= needed || attempts >= limit) break;
         await tryCandidate(cand, cand.type);
       }
 

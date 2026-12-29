@@ -9,7 +9,7 @@ import path from 'path';
 import multer from 'multer';
 import { PrismaClient } from '@prisma/client';
 import { requireAuth, requireAdmin } from '../../middlewares/auth.js';
-import reels, { PLATFORMS, assetLink, dayKey, defaultPlatforms } from '../../services/reels.service.js';
+import reels, { PLATFORMS, assetLink, dayKey, defaultPlatforms, retryPinterestOriginal } from '../../services/reels.service.js';
 import youtube from '../../services/youtube.service.js';
 import tiktok, { PRIVACY_LEVELS } from '../../services/tiktok.service.js';
 import threads from '../../services/threads.service.js';
@@ -609,6 +609,9 @@ router.post('/:id/publish', requireAuth, requireAdmin, async (req, res) => {
   try {
     const post = await prisma.reelPost.findUnique({ where: { id: parseInt(req.params.id, 10) } });
     if (!post) return res.status(404).json({ error: 'Reel no encontrado' });
+    if (isOriginal(post) && post.status === 'FAILED' && post.platforms?.[0] === 'pinterest') {
+      return res.json({ post: await retryPinterestOriginal(post) });
+    }
     if (isOriginal(post)) return res.status(409).json({ error: 'Los originales solo salen con programación y aprobación explícitas' });
     if (post.status === 'PUBLISHED') return res.status(400).json({ error: 'Este reel ya está publicado' });
     if (post.publishing) return res.status(409).json({ error: 'Este reel ya se está publicando' });

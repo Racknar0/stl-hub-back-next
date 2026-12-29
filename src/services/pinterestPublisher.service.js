@@ -1,5 +1,6 @@
 import sharp from 'sharp';
 import pinterestService from './pinterest.service.js';
+import { pinCoverSeconds } from '../utils/pinterestPublishing.js';
 import { PrismaClient } from '@prisma/client';
 import fs from 'fs';
 import path from 'path';
@@ -452,7 +453,7 @@ class PinterestPublisherService {
       title: String(title || '').slice(0, 100),
       description: String(description || '').slice(0, 500),
       link: link || '',
-      media_source: { source_type: 'video_id', media_id: reg.media_id, cover_image_key_frame_time: coverSeconds },
+      media_source: { source_type: 'video_id', media_id: reg.media_id, cover_image_key_frame_time: pinCoverSeconds(coverSeconds) },
     };
     const createPin = (body) => fetch(`${this.baseUrl}/pins`, {
       method: 'POST',

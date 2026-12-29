@@ -19,6 +19,7 @@ import { getChannelVariantVideo, cleanVariants } from './reelsVideoVariants.serv
 import { publishDueHorizontal } from './horizontalShowcase.service.js';
 import { shortOrLong, setFixedLink, BIO_CODE } from './shortLinks.service.js';
 import pinterestPublisher from './pinterestPublisher.service.js';
+import { canRetryPin } from '../utils/pinterestPublishing.js';
 import { latestTrends, upcomingEvents, buildTrendBrief, topicTrends } from './trends.service.js';
 
 const prisma = new PrismaClient();
@@ -974,6 +975,20 @@ export async function publishExtraPlatform(postId, platform) {
 export function publishInBackground(post) {
   if (inFlight.has(post.id)) throw Object.assign(new Error('Este reel ya se está publicando'), { status: 409 });
   publishReel(post).catch(e => console.error(`[REELS] Reel ${post.id}:`, e.message));
+}
+
+// El worker conserva la hora, la aprobación y la cuenta del original. No admitir dos reintentos simultáneos.
+export async function retryPinterestOriginal(post) {
+  if (!canRetryPin(post) || missingFields(post).length) {
+    throw invalid('El original debe estar aprobado, vencido y rechazado explícitamente por Pinterest', 409);
+  }
+  const result = await prisma.reelPost.updateMany({
+    where: { id: post.id, updatedAt: post.updatedAt, status: 'FAILED', approved: true, publishing: false,
+      publishedAt: null, scheduledAt: { lte: new Date() } },
+    data: { status: 'PENDING', errorMessage: null },
+  });
+  if (result.count !== 1) throw invalid('El estado de la publicación ya cambió', 409);
+  return prisma.reelPost.findUnique({ where: { id: post.id } });
 }
 
 /** Publica los reels aprobados cuya hora ya llegó. */
