@@ -1,5 +1,6 @@
 import jwt from 'jsonwebtoken'
 import { buildCommerceRows, purgeCommerceEvents } from '../services/commerceMetrics.service.js'
+import { isAutomatedAnalyticsAgent } from '../utils/analyticsUserAgent.js'
 
 const BOT = /bot|crawler|spider|curl|wget|slurp|facebookexternalhit|whatsapp|headless|python|axios|go-http|httpx|aiohttp|scrapy|node-fetch|undici/i
 
@@ -36,7 +37,8 @@ export function createCommerceHandler(prisma, { getCommerceContext, isAllowedTra
       const skip = () => res.status(200).json({ ok: true, inserted: 0, ignored: events.length })
       if (req.headers['sec-gpc'] === '1' || req.headers.dnt === '1') return skip()
       const domain = getDomain(req.headers, isAllowedTrackingHost)
-      if (!domain || !req.headers['user-agent'] || BOT.test(req.headers['user-agent'])) return skip()
+      const userAgent = req.headers['user-agent']
+      if (!domain || !userAgent || BOT.test(userAgent) || isAutomatedAnalyticsAgent(userAgent)) return skip()
 
       const now = clock()
       const bucket = Math.floor(now / 60000)

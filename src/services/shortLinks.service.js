@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { PrismaClient } from '@prisma/client';
+import { isAutomatedAnalyticsAgent } from '../utils/analyticsUserAgent.js';
 
 const prisma = new PrismaClient();
 
@@ -65,15 +66,15 @@ export async function setFixedLink(code, { targetUrl, source, label = null, refT
 }
 
 /** Destino de un código corto; suma el clic salvo que venga de un bot. null si no existe. */
-export async function resolveShortLink(code, { userAgent = '' } = {}) {
+export async function resolveShortLink(code, { userAgent = '' } = {}, database = prisma) {
   const clean = String(code || '').trim().toLowerCase();
   if (!/^[a-z0-9_-]{2,32}$/.test(clean)) return null;
-  const link = await prisma.shortLink.findUnique({ where: { code: clean } });
+  const link = await database.shortLink.findUnique({ where: { code: clean } });
   if (!link) return null;
-  if (!BOT_UA.test(String(userAgent))) {
-    await prisma.$transaction([
-      prisma.shortLink.update({ where: { id: link.id }, data: { clicks: { increment: 1 }, lastClickAt: new Date() } }),
-      prisma.shortLinkClick.create({ data: { shortLinkId: link.id, source: link.source } }),
+  if (!BOT_UA.test(String(userAgent)) && !isAutomatedAnalyticsAgent(userAgent)) {
+    await database.$transaction([
+      database.shortLink.update({ where: { id: link.id }, data: { clicks: { increment: 1 }, lastClickAt: new Date() } }),
+      database.shortLinkClick.create({ data: { shortLinkId: link.id, source: link.source } }),
     ]).catch(e => console.warn('[SHORT] No se pudo registrar el clic:', e.message));
   }
   return link.targetUrl;

@@ -11,11 +11,13 @@ function validDate(value) {
 
 /**
  * GET /api/metrics/short-links/timeseries?from=YYYY-MM-DD&to=YYYY-MM-DD (admin)
- * Clics de personas en los enlaces cortos por día (UTC, como la gráfica de tiradas), con el desglose por red.
+ * Clics en enlaces cortos por día y red. UTC por defecto, calendario colombiano con tz=bogota.
  */
 export function createShortLinkClicksTimeseriesHandler(database) {
   return async function getShortLinkClicksTimeseries(req, res) {
-    const now = new Date();
+    const bogota = req.query.tz === 'bogota';
+    const offset = bogota ? 5 * 3600000 : 0;
+    const now = new Date(Date.now() - offset);
     const to = String(req.query.to || now.toISOString().slice(0, 10));
     const from = String(req.query.from || new Date(now.getTime() - 14 * DAY_MS).toISOString().slice(0, 10));
     if (!validDate(from) || !validDate(to)) return res.status(400).json({ error: 'invalid-dates' });
@@ -25,12 +27,12 @@ export function createShortLinkClicksTimeseriesHandler(database) {
     if (days < 1 || days > 3660) return res.status(400).json({ error: 'invalid-range' });
     try {
       const rows = await database.shortLinkClick.findMany({
-        where: { createdAt: { gte: new Date(start), lt: new Date(end + DAY_MS) } },
+        where: { createdAt: { gte: new Date(start + offset), lt: new Date(end + DAY_MS + offset) } },
         select: { createdAt: true, source: true },
       });
       const byDay = new Map();
       for (const row of rows) {
-        const date = row.createdAt.toISOString().slice(0, 10);
+        const date = new Date(row.createdAt.getTime() - offset).toISOString().slice(0, 10);
         const day = byDay.get(date) || { clicks: 0, bySource: {} };
         day.clicks += 1;
         day.bySource[row.source] = (day.bySource[row.source] || 0) + 1;
@@ -42,7 +44,7 @@ export function createShortLinkClicksTimeseriesHandler(database) {
         const day = byDay.get(date);
         series.push({ date, clicks: day?.clicks || 0, bySource: day?.bySource || {} });
       }
-      return res.json({ from, to, granularity: 'day', timezone: 'UTC', series });
+      return res.json({ from, to, granularity: 'day', timezone: bogota ? 'America/Bogota' : 'UTC', series });
     } catch (error) {
       console.error('getShortLinkClicksTimeseries error', error);
       return res.status(500).json({ error: 'internal' });

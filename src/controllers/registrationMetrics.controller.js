@@ -1,3 +1,5 @@
+import { buildDateRangeUtc5 } from '../utils/commerceRange.js';
+
 const DAY_MS = 86400000;
 const BOGOTA_OFFSET_MS = 5 * 3600000;
 
@@ -112,23 +114,9 @@ export function buildRegistrationSeries(rows, fromDate, toDate, granularity) {
 export function createRegistrationTimeseriesHandler(prisma, { now = () => new Date() } = {}) {
   return async (req, res) => {
     try {
-      const current = now();
-      const fromRaw = String(req.query.from || '').trim();
-      const toRaw = String(req.query.to || '').trim();
-      // Preserve the existing endpoint's boundaries and range expansion exactly.
-      const toDate = toRaw ? new Date(`${toRaw}T23:59:59`) : current;
-      const fromDate = fromRaw ? new Date(`${fromRaw}T00:00:00`) : new Date(current.getTime() - 30 * DAY_MS);
-      if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime()) || fromDate > toDate) return res.status(400).json({ error: 'invalid-dates' });
-      const diffDays = (toDate - fromDate) / DAY_MS;
-      const granularity = diffDays <= 1 ? 'hour' : diffDays <= 20 ? 'day' : diffDays <= 100 ? 'week' : 'month';
-      if (granularity === 'week') {
-        const day = fromDate.getDay();
-        fromDate.setDate(fromDate.getDate() - day + (day === 0 ? -6 : 1));
-        fromDate.setHours(0, 0, 0, 0);
-      } else if (granularity === 'month') {
-        fromDate.setDate(1);
-        fromDate.setHours(0, 0, 0, 0);
-      }
+      const { from: fromRaw, to: toRaw } = req.query;
+      const { fromDate, toDate, granularity, error } = buildDateRangeUtc5(fromRaw, toRaw, 30, now());
+      if (error) return res.status(400).json({ error });
       // One snapshot for total and attribution so every registration is counted once.
       // Click identifiers are grouped as booleans, not returned or exposed in the API.
       const rows = await prisma.$queryRawUnsafe(`
@@ -145,7 +133,7 @@ export function createRegistrationTimeseriesHandler(prisma, { now = () => new Da
                  hasClickGclid, hasClickFbclid, hasClickTtclid, hasClickMsclkid
         ORDER BY registrationHour ASC
       `, fromDate, toDate);
-      return res.json({ from: fromDate.toISOString().slice(0, 10), to: toDate.toISOString().slice(0, 10), granularity,
+      return res.json({ from: dayInBogota(fromDate), to: dayInBogota(toDate), granularity,
         ...buildRegistrationSeries(rows, fromDate, toDate, granularity) });
     } catch (error) {
       console.error('getRegistrationTimeseries error', error);

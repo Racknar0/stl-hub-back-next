@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { classifyRegistrationSource, createRegistrationTimeseriesHandler } from '../src/controllers/registrationMetrics.controller.js';
 
 const previousTimezone = process.env.TZ;
-process.env.TZ = 'UTC'; // Production's existing range parsing; buckets are Bogotá.
+process.env.TZ = 'UTC'; // El servidor en UTC debe consultar el calendario de Bogotá.
+const now = () => new Date('2026-12-01T18:00:00Z');
 after(() => { if (previousTimezone === undefined) delete process.env.TZ; else process.env.TZ = previousTimezone; });
 const response = () => ({ statusCode: 200, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } });
 function mockDatabase(rows = []) {
@@ -53,23 +54,24 @@ test('click identifiers classify fallback attribution without exposing identifie
 
 test('one aggregate supplies both legacy registrations and zero-filled daily source counts', async () => {
   const db = mockDatabase([
-    { registrationHour: '2026-10-31 20:00:00', cnt: 1n, utmSource: null },
+    { registrationHour: '2026-11-01 00:00:00', cnt: 1n, utmSource: null },
     { registrationHour: '2026-11-01 09:00:00', cnt: 2n, utmSource: 'google' },
     { registrationHour: '2026-11-03 11:00:00', cnt: 1n, utmReferrer: 'https://www.pinterest.com/' },
-    { registrationHour: '2026-11-03 11:00:00', cnt: 3n, hasClickFbclid: 1 },
+    { registrationHour: '2026-11-03 23:00:00', cnt: 3n, hasClickFbclid: 1 },
   ]);
   const res = response();
-  await createRegistrationTimeseriesHandler(db)({ query: { from: '2026-11-01', to: '2026-11-03' } }, res);
+  await createRegistrationTimeseriesHandler(db, { now })({ query: { from: '2026-11-01', to: '2026-11-03' } }, res);
   assert.equal(db.calls.length, 1);
   const [sql, from, to] = db.calls[0];
   assert.match(sql, /FROM user/); assert.match(sql, /DATE_SUB\(createdAt, INTERVAL 5 HOUR\)/);
-  assert.equal(from.toISOString(), '2026-11-01T00:00:00.000Z');
-  assert.equal(to.toISOString(), '2026-11-03T23:59:59.000Z');
+  assert.equal(from.toISOString(), '2026-11-01T05:00:00.000Z');
+  assert.equal(to.toISOString(), '2026-11-04T04:59:59.999Z');
+  assert.equal(res.body.from, '2026-11-01');
+  assert.equal(res.body.to, '2026-11-03');
   assert.equal(res.body.granularity, 'day'); assert.equal(res.body.timezone, 'America/Bogota');
-  assert.deepEqual(res.body.series, [{ date: '2026-10-31', count: 1 }, { date: '2026-11-01', count: 2 }, { date: '2026-11-03', count: 4 }]);
-  // Existing UTC server boundaries include a partial preceding Bogotá date.
-  assert.deepEqual(res.body.sourceSeries.map(row => row.date), ['2026-10-31', '2026-11-01', '2026-11-02', '2026-11-03']);
-  assert.ok(Object.values(res.body.sourceSeries[2].channels).every(count => count === 0));
+  assert.deepEqual(res.body.series, [{ date: '2026-11-01', count: 3 }, { date: '2026-11-03', count: 4 }]);
+  assert.deepEqual(res.body.sourceSeries.map(row => row.date), ['2026-11-01', '2026-11-02', '2026-11-03']);
+  assert.ok(Object.values(res.body.sourceSeries[1].channels).every(count => count === 0));
   assert.equal(res.body.sourceTotals.find(row => row.source === 'unknown').label, 'Sin identificar');
   assert.equal(res.body.sourceTotals.find(row => row.source === 'direct').total, 0);
   assert.equal(res.body.total, 7); assertTotals(res.body);
@@ -83,19 +85,24 @@ test('hour, week and month keep their legacy buckets while sources stay daily', 
     [{ from: '2026-03-12', to: '2026-11-03' }, '2026-05-04 10:00:00', 'month', '2026-05-01'],
   ]) {
     const db = mockDatabase([{ registrationHour: row, cnt: 2, utmSource: 'telegram' }]);
-    const res = response(); await createRegistrationTimeseriesHandler(db)({ query }, res);
+    const res = response(); await createRegistrationTimeseriesHandler(db, { now })({ query }, res);
+    assert.equal(db.calls[0][1].toISOString(), query.from + 'T05:00:00.000Z');
+    assert.equal(+db.calls[0][2], Date.parse(query.to + 'T23:59:59.999-05:00'));
+    assert.equal(res.body.sourceSeries[0].date, query.from);
+    assert.equal(res.body.sourceSeries.at(-1).date, query.to);
     assert.equal(res.body.granularity, granularity);
     assert.deepEqual(res.body.series, [{ date: bucket, count: 2 }]); assertTotals(res.body);
     assert.ok(res.body.sourceSeries.every(item => Object.keys(item.channels).length === 12));
   }
 });
 
-test('mocked current date preserves the existing default range and empty buckets', async () => {
+test('default covers 30 calendar days through now with no extra days from the first week', async () => {
   const db = mockDatabase(); const res = response();
   await createRegistrationTimeseriesHandler(db, { now: () => new Date('2026-11-14T12:00:00Z') })({ query: {} }, res);
-  assert.equal(db.calls[0][1].toISOString(), '2026-10-12T00:00:00.000Z');
+  assert.equal(db.calls[0][1].toISOString(), '2026-10-16T05:00:00.000Z');
   assert.equal(db.calls[0][2].toISOString(), '2026-11-14T12:00:00.000Z');
   assert.equal(res.body.granularity, 'week'); assert.deepEqual(res.body.series, []);
+  assert.equal(res.body.sourceSeries.length, 30);
   assert.ok(res.body.sourceSeries.every(row => row.total === 0)); assertTotals(res.body);
 });
 

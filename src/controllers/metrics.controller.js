@@ -8,6 +8,8 @@ import { toCopAmountFromPayment } from '../utils/paymentCurrency.js';
 import { createRegistrationTimeseriesHandler } from './registrationMetrics.controller.js';
 import { createCommerceHandler } from './commerceMetrics.controller.js';
 import { getCommerceContext } from '../utils/commerce.js';
+import { isAutomatedAnalyticsAgent } from '../utils/analyticsUserAgent.js';
+import { buildDateRangeUtc5, commerceRange, commerceQueryRange } from '../utils/commerceRange.js';
 import { archiveSearchBatch } from '../services/searchRetention.service.js';
 import { isAdminUser } from '../utils/paymentAttempts.js';
 
@@ -53,36 +55,17 @@ const siteVisitGuardState = globalThis.__siteVisitGuardState || {
 }
 globalThis.__siteVisitGuardState = siteVisitGuardState
 
-function parseUtc5DateBoundary(rawDate, { endOfDay = false } = {}) {
-  const value = String(rawDate || '').trim()
-  const m = value.match(/^(\d{4})-(\d{2})-(\d{2})$/)
-  if (!m) return new Date(NaN)
-
-  const year = Number(m[1])
-  const month = Number(m[2])
-  const day = Number(m[3])
-  const hour = endOfDay ? 23 : 0
-  const minute = endOfDay ? 59 : 0
-  const second = endOfDay ? 59 : 0
-  const ms = endOfDay ? 999 : 0
-
-  return new Date(Date.UTC(year, month - 1, day, hour + UTC5_OFFSET_HOURS, minute, second, ms))
-}
-
 function formatDateInUtc5(date) {
   if (!(date instanceof Date) || Number.isNaN(date.getTime())) return ''
   return new Date(date.getTime() - UTC5_OFFSET_MS).toISOString().slice(0, 10)
 }
 
-function buildDateRangeUtc5(fromRaw, toRaw, defaultDays = 30) {
-  const now = new Date()
-  const fromDate = fromRaw
-    ? parseUtc5DateBoundary(fromRaw, { endOfDay: false })
-    : new Date(now.getTime() - defaultDays * 24 * 60 * 60 * 1000)
-  const toDate = toRaw
-    ? parseUtc5DateBoundary(toRaw, { endOfDay: true })
-    : now
-  return { fromDate, toDate }
+function chartBucketSql(granularity, field = 'createdAt') {
+  const local = field === 'downloadedAt' ? 'DATE_SUB(downloadedAt, INTERVAL 5 HOUR)' : 'DATE_SUB(createdAt, INTERVAL 5 HOUR)'
+  if (granularity === 'hour') return `DATE_FORMAT(${local}, '%Y-%m-%d %H:00:00')`
+  if (granularity === 'day') return `DATE(${local})`
+  if (granularity === 'week') return `DATE(DATE_SUB(${local}, INTERVAL WEEKDAY(${local}) DAY))`
+  return `DATE_FORMAT(${local}, '%Y-%m-01')`
 }
 
 function parseHostname(rawUrl) {
@@ -494,14 +477,28 @@ export async function getDownloadMetrics(req, res) {
   }
 }
 
+// Sin fechas, los widgets antiguos conservan sus períodos. Una fecha sola es un error.
+function customMetricBounds({ from, to } = {}, now = new Date()) {
+  if (from === undefined && to === undefined) return undefined
+  const range = commerceRange('custom', now, { from, to })
+  if (!range) return null
+  const { start, end } = commerceQueryRange(range)
+  return { gte: start, lt: end }
+}
+
 export async function getSalesMetrics(req, res) {
   try {
     const now = new Date();
+    const custom = customMetricBounds(req.query, now);
+    if (custom === null) return res.status(400).json({ error: 'invalid_range' });
     const boundaries = buildSalesRangeBoundaries(now);
     const maxItemsPerRange = Math.max(10, Number(process.env.SALES_METRICS_ITEMS_PER_RANGE || 40) || 40);
+    const localNow = new Date(now.getTime() - UTC5_OFFSET_MS);
+    const chartFrom = new Date(Date.UTC(localNow.getUTCFullYear(), localNow.getUTCMonth() - 5, 1, UTC5_OFFSET_HOURS));
+    const providerTotals = { PayPal: 0, MercadoPago: 0, Otros: 0 };
 
     const completedPayments = await prisma.payment.findMany({
-      where: { status: 'COMPLETED' },
+      where: { status: 'COMPLETED', ...(custom && { createdAt: { lt: now } }) },
       orderBy: { createdAt: 'desc' },
       select: {
         id: true,
@@ -514,6 +511,7 @@ export async function getSalesMetrics(req, res) {
     });
 
     const rangeKeys = ['hoy', '1d', '2d', '3d', '7d', '1w', '15d', '1m', '1y', 'all'];
+    if (custom) rangeKeys.push('custom');
     const totals = {};
     const items = {};
     for (const key of rangeKeys) {
@@ -533,12 +531,19 @@ export async function getSalesMetrics(req, res) {
         amountCop,
         amountOriginal: Number(payment.amount || 0),
         currency: String(payment.currency || 'USD').toUpperCase(),
-        date: paymentDate.toISOString().slice(0, 10),
+        date: custom ? formatDateInUtc5(paymentDate) : paymentDate.toISOString().slice(0, 10),
         createdAt: paymentDate.toISOString(),
       };
 
       totals.all += amountCop;
-      if (items.all.length < maxItemsPerRange) items.all.push(row);
+      // La gráfica mensual suma las filas de items.all, incluso si hay más que el límite de la tabla.
+      if (items.all.length < maxItemsPerRange || (custom && paymentDate >= chartFrom)) items.all.push(row);
+      if (custom && paymentDate >= custom.gte && paymentDate < custom.lt) {
+        totals.custom += amountCop;
+        const provider = row.method === 'PayPal' || row.method === 'MercadoPago' ? row.method : 'Otros';
+        providerTotals[provider] += amountCop;
+        if (items.custom.length < maxItemsPerRange) items.custom.push(row);
+      }
 
       for (const [key, boundaryDate] of Object.entries(boundaries)) {
         if (boundaryDate && paymentDate >= boundaryDate) {
@@ -550,6 +555,9 @@ export async function getSalesMetrics(req, res) {
       }
     }
 
+    if (custom) {
+      for (const provider of Object.keys(providerTotals)) providerTotals[provider] = roundMoney(providerTotals[provider]);
+    }
     return res.json({
       currency: 'COP',
       totals: {
@@ -558,7 +566,9 @@ export async function getSalesMetrics(req, res) {
         '1m': roundMoney(totals['1m']),
         '1y': roundMoney(totals['1y']),
         all: roundMoney(totals.all),
+        ...(custom && { custom: roundMoney(totals.custom) }),
       },
+      ...(custom && { providerTotals }),
       items,
       totalPayments: completedPayments.length,
     });
@@ -571,6 +581,9 @@ export async function getSalesMetrics(req, res) {
 export async function getRegistrationMetrics(req, res) {
   try {
     const now = new Date()
+    const custom = customMetricBounds(req.query, now)
+    if (custom === null) return res.status(400).json({ error: 'invalid_range' })
+    if (custom) return res.json({ custom: await prisma.user.count({ where: { createdAt: custom } }) })
     const todayStartUtc5 = getStartOfDayUtc5(now)
     const threeDaysAgo = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000)
     const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000)
@@ -596,6 +609,8 @@ export async function getRegistrationMetrics(req, res) {
 export async function getTopDownloads(req, res) {
   try {
     const now = new Date()
+    const custom = customMetricBounds(req.query, now)
+    if (custom === null) return res.status(400).json({ error: 'invalid_range' })
     const ranges = {
       'hoy': new Date(now.getTime() - 1 * 24 * 60 * 60 * 1000),
       '2d': new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000),
@@ -607,9 +622,9 @@ export async function getTopDownloads(req, res) {
       'all': undefined,
     }
 
-    const opts = (gte) => ({
+    const opts = (downloadedAt) => ({
       by: ['assetId', 'assetTitle'],
-      where: gte ? { downloadedAt: { gte } } : undefined,
+      where: downloadedAt ? { downloadedAt } : undefined,
       _count: { id: true },
       orderBy: { _count: { id: 'desc' } },
       take: 100,
@@ -617,8 +632,10 @@ export async function getTopDownloads(req, res) {
 
     const mapGroup = (arr) => arr.map(r => ({ name: r.assetTitle || `#${r.assetId}`, count: r._count?.id || 0 }))
 
+    if (custom) return res.json({ custom: mapGroup(await prisma.downloadHistory.groupBy(opts(custom))) })
+
     const promises = Object.entries(ranges).map(async ([key, date]) => {
-      const res = await prisma.downloadHistory.groupBy(opts(date))
+      const res = await prisma.downloadHistory.groupBy(opts(date && { gte: date }))
       return { key, data: mapGroup(res) }
     })
     
@@ -675,7 +692,7 @@ export async function recordCampaignVisit(req, res) {
     const botPattern = /bot|googlebot|crawler|spider|robot|crawling|curl|wget|slurp|facebookexternalhit|whatsapp|bingbot|yandex|baiduspider/i
 
     // 1. Filtrar bots
-    if (botPattern.test(userAgent)) {
+    if (botPattern.test(userAgent) || isAutomatedAnalyticsAgent(userAgent)) {
       return res.status(200).json({ ok: true, ignored: true, reason: 'bot_detected' })
     }
 
@@ -783,6 +800,8 @@ export async function recordSearchClick(req, res) {
 export async function getSearchInsights(req, res) {
   try {
     const now = Date.now()
+    const custom = customMetricBounds(req.query, new Date(now))
+    if (custom === null) return res.status(400).json({ error: 'invalid_range' })
     const mk = (ms) => new Date(now - ms)
     const ranges = {
       'hoy': mk(1 * 24 * 60 * 60 * 1000),
@@ -795,9 +814,9 @@ export async function getSearchInsights(req, res) {
       all: null,
     }
 
-    const buildFor = async (gte) => {
-      const whereEvents = gte ? { createdAt: { gte } } : undefined
-      const whereClicks = gte ? { createdAt: { gte } } : undefined
+    const buildFor = async (createdAt) => {
+      const whereEvents = createdAt ? { createdAt } : undefined
+      const whereClicks = createdAt ? { createdAt } : undefined
 
       const [
         topQueries,
@@ -806,6 +825,7 @@ export async function getSearchInsights(req, res) {
         totalClicks,
         topClicked,
         aiSearches,
+        customAiTotal,
       ] = await Promise.all([
         prisma.searchEvent.groupBy({
           by: ['queryNormNoAccents'],
@@ -840,6 +860,7 @@ export async function getSearchInsights(req, res) {
           orderBy: { _count: { id: 'desc' } },
           take: 60,
         }),
+        custom && prisma.searchEvent.count({ where: { createdAt, isAiSearch: true } }),
       ])
 
       const zeroMap = new Map((zeroQueries || []).map((z) => [z.queryNormNoAccents, z._count?.id || 0]))
@@ -873,7 +894,7 @@ export async function getSearchInsights(req, res) {
         count: r._count?.id || 0,
       }))
 
-      const totalAiSearches = aiSearches.reduce((sum, a) => sum + (a._count?.id || 0), 0)
+      const totalAiSearches = customAiTotal ?? aiSearches.reduce((sum, a) => sum + (a._count?.id || 0), 0)
 
       return {
         totals: { searches: totalSearches, clicks: totalClicks, aiSearches: totalAiSearches },
@@ -883,10 +904,11 @@ export async function getSearchInsights(req, res) {
       }
     }
 
+    if (custom) return res.json({ custom: await buildFor(custom) })
     const out = {}
     for (const [k, gte] of Object.entries(ranges)) {
       // eslint-disable-next-line no-await-in-loop
-      out[k] = await buildFor(gte)
+      out[k] = await buildFor(gte && { gte })
     }
 
     out['1d'] = out['hoy']
@@ -901,9 +923,12 @@ export async function getSearchInsights(req, res) {
 
 export async function getRecentSearches(req, res) {
   try {
+    const custom = customMetricBounds(req.query)
+    if (custom === null) return res.status(400).json({ error: 'invalid_range' })
     const limit = Math.min(Math.max(1, Number(req.query?.limit) || 50), 100)
 
     const rows = await prisma.searchEvent.findMany({
+      where: custom ? { createdAt: custom } : undefined,
       orderBy: { createdAt: 'desc' },
       take: limit,
       select: {
@@ -1019,7 +1044,7 @@ export async function recordSiteVisit(req, res) {
     const userAgent = req.headers['user-agent'] || ''
     const botPattern = /bot|googlebot|crawler|spider|robot|crawling|curl|wget|slurp|facebookexternalhit|whatsapp|bingbot|yandex|baiduspider|headless|python|axios|go-http|httpx|aiohttp|scrapy|node-fetch|undici/i
 
-    if (botPattern.test(userAgent)) {
+    if (botPattern.test(userAgent) || isAutomatedAnalyticsAgent(userAgent)) {
       return res.status(200).json({ ok: true, ignored: true, reason: 'bot_detected' })
     }
 
@@ -1082,6 +1107,19 @@ export async function recordSiteVisit(req, res) {
 export async function getSiteVisitsMetrics(req, res) {
   try {
     const now = new Date()
+    const custom = customMetricBounds(req.query, now)
+    if (custom === null) return res.status(400).json({ error: 'invalid_range' })
+    if (custom) {
+      const [[row], downloads] = await Promise.all([
+        prisma.$queryRaw`SELECT COUNT(*) AS pv, COUNT(DISTINCT sessionId) AS sessions, COUNT(DISTINCT visitorId) AS visitors
+          FROM sitevisit WHERE createdAt >= ${custom.gte} AND createdAt < ${custom.lt}`,
+        prisma.downloadHistory.count({ where: { downloadedAt: custom } }),
+      ])
+      return res.json({
+        pv: { custom: Number(row.pv) }, sessions: { custom: Number(row.sessions) },
+        visitors: { custom: Number(row.visitors) }, downloads: { custom: downloads },
+      })
+    }
     
     // Colombia is UTC-5. Get start of today in UTC-5
     const utc5Date = new Date(now.getTime() - 5 * 60 * 60 * 1000)
@@ -1190,55 +1228,10 @@ export async function getSiteVisitsMetrics(req, res) {
 
 export async function getSiteVisitsTimeseries(req, res) {
   try {
-    const fromRaw = String(req.query.from || '').trim()
-    const toRaw = String(req.query.to || '').trim()
-
-    const { fromDate: fromDateRaw, toDate } = buildDateRangeUtc5(fromRaw, toRaw, 30)
-    let fromDate = new Date(fromDateRaw)
-
-    if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime())) {
-      return res.status(400).json({ error: 'invalid-dates' })
-    }
-
-    if (toDate.getTime() < fromDate.getTime()) {
-      return res.status(400).json({ error: 'invalid-range' })
-    }
-
-    const diffMs = toDate.getTime() - fromDate.getTime()
-    const diffDays = diffMs / (24 * 60 * 60 * 1000)
-
-    let granularity, dateExpr, dateFormat, userDateExpr
-    if (diffDays <= 1) {
-      granularity = 'hour'
-      dateExpr = "DATE_FORMAT(DATE_SUB(createdAt, INTERVAL 5 HOUR), '%Y-%m-%d %H:00:00')"
-      userDateExpr = "DATE_FORMAT(DATE_SUB(createdAt, INTERVAL 5 HOUR), '%Y-%m-%d %H:00:00')"
-      dateFormat = '%Y-%m-%d %H:00'
-    } else if (diffDays <= 20) {
-      granularity = 'day'
-      dateExpr = 'DATE(DATE_SUB(createdAt, INTERVAL 5 HOUR))'
-      userDateExpr = 'DATE(DATE_SUB(createdAt, INTERVAL 5 HOUR))'
-      dateFormat = '%Y-%m-%d'
-    } else if (diffDays <= 100) {
-      granularity = 'week'
-      dateExpr = "DATE(DATE_SUB(DATE_SUB(createdAt, INTERVAL 5 HOUR), INTERVAL WEEKDAY(DATE_SUB(createdAt, INTERVAL 5 HOUR)) DAY))"
-      userDateExpr = "DATE(DATE_SUB(DATE_SUB(createdAt, INTERVAL 5 HOUR), INTERVAL WEEKDAY(DATE_SUB(createdAt, INTERVAL 5 HOUR)) DAY))"
-      dateFormat = '%Y-%m-%d'
-    } else {
-      granularity = 'month'
-      dateExpr = "DATE_FORMAT(DATE_SUB(createdAt, INTERVAL 5 HOUR), '%Y-%m-01')"
-      userDateExpr = "DATE_FORMAT(DATE_SUB(createdAt, INTERVAL 5 HOUR), '%Y-%m-01')"
-      dateFormat = '%Y-%m-01'
-    }
-
-    if (granularity === 'week') {
-      const day = fromDate.getDay();
-      const diff = fromDate.getDate() - day + (day === 0 ? -6 : 1); // Lunes
-      fromDate.setDate(diff);
-      fromDate.setHours(0, 0, 0, 0);
-    } else if (granularity === 'month') {
-      fromDate.setDate(1);
-      fromDate.setHours(0, 0, 0, 0);
-    }
+    const { from: fromRaw, to: toRaw } = req.query
+    const { fromDate, toDate, granularity, error } = buildDateRangeUtc5(fromRaw, toRaw, 30)
+    if (error) return res.status(400).json({ error })
+    const dateExpr = chartBucketSql(granularity)
 
     const query = `
       SELECT ${dateExpr} as bucket,
@@ -1252,7 +1245,7 @@ export async function getSiteVisitsTimeseries(req, res) {
     `
 
     const userQuery = `
-      SELECT ${userDateExpr} as bucket,
+      SELECT ${dateExpr} as bucket,
              COUNT(*) as cnt
       FROM user
       WHERE createdAt >= ? AND createdAt <= ?
@@ -1314,18 +1307,9 @@ export async function getSiteVisitsTimeseries(req, res) {
 
 export async function getTopPages(req, res) {
   try {
-    const fromRaw = String(req.query.from || '').trim()
-    const toRaw = String(req.query.to || '').trim()
-
-    const { fromDate, toDate } = buildDateRangeUtc5(fromRaw, toRaw, 30)
-
-    if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime())) {
-      return res.status(400).json({ error: 'invalid-dates' })
-    }
-
-    if (toDate.getTime() < fromDate.getTime()) {
-      return res.status(400).json({ error: 'invalid-range' })
-    }
+    const { from: fromRaw, to: toRaw } = req.query
+    const { fromDate, toDate, error } = buildDateRangeUtc5(fromRaw, toRaw, 30)
+    if (error) return res.status(400).json({ error })
 
     const rows = await prisma.$queryRawUnsafe(
       `SELECT path, COUNT(*) as cnt
@@ -1387,44 +1371,10 @@ export async function recordPlanClick(req, res) {
 
 export async function getPlanClickTimeseries(req, res) {
   try {
-    const now = new Date()
-    const fromRaw = String(req.query.from || '').trim()
-    const toRaw = String(req.query.to || '').trim()
-
-    const toDate = toRaw ? new Date(`${toRaw}T23:59:59`) : now
-    const fromDate = fromRaw ? new Date(`${fromRaw}T00:00:00`) : new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000)
-
-    if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime())) {
-      return res.status(400).json({ error: 'invalid-dates' })
-    }
-
-    const diffMs = toDate.getTime() - fromDate.getTime()
-    const diffDays = diffMs / (24 * 60 * 60 * 1000)
-
-    let granularity, dateExpr
-    if (diffDays <= 1) {
-      granularity = 'hour'
-      dateExpr = "DATE_FORMAT(DATE_SUB(createdAt, INTERVAL 5 HOUR), '%Y-%m-%d %H:00:00')"
-    } else if (diffDays <= 20) {
-      granularity = 'day'
-      dateExpr = 'DATE(DATE_SUB(createdAt, INTERVAL 5 HOUR))'
-    } else if (diffDays <= 100) {
-      granularity = 'week'
-      dateExpr = "DATE(DATE_SUB(DATE_SUB(createdAt, INTERVAL 5 HOUR), INTERVAL WEEKDAY(DATE_SUB(createdAt, INTERVAL 5 HOUR)) DAY))"
-    } else {
-      granularity = 'month'
-      dateExpr = "DATE_FORMAT(DATE_SUB(createdAt, INTERVAL 5 HOUR), '%Y-%m-01')"
-    }
-
-    if (granularity === 'week') {
-      const day = fromDate.getDay();
-      const diff = fromDate.getDate() - day + (day === 0 ? -6 : 1); // Lunes
-      fromDate.setDate(diff);
-      fromDate.setHours(0, 0, 0, 0);
-    } else if (granularity === 'month') {
-      fromDate.setDate(1);
-      fromDate.setHours(0, 0, 0, 0);
-    }
+    const { from: fromRaw, to: toRaw } = req.query
+    const { fromDate, toDate, granularity, error } = buildDateRangeUtc5(fromRaw, toRaw, 30)
+    if (error) return res.status(400).json({ error })
+    const dateExpr = chartBucketSql(granularity)
 
     const query = `
       SELECT ${dateExpr} as bucket,
@@ -1457,8 +1407,8 @@ export async function getPlanClickTimeseries(req, res) {
     const series = Array.from(bucketMap.values())
 
     return res.json({
-      from: fromDate.toISOString().slice(0, 10),
-      to: toDate.toISOString().slice(0, 10),
+      from: formatDateInUtc5(fromDate),
+      to: formatDateInUtc5(toDate),
       granularity,
       series,
     })
@@ -1472,9 +1422,12 @@ export const getRegistrationTimeseries = createRegistrationTimeseriesHandler(pri
 
 export async function getRecentDownloads(req, res) {
   try {
+    const custom = customMetricBounds(req.query)
+    if (custom === null) return res.status(400).json({ error: 'invalid_range' })
     const limit = Math.min(Number(req.query.limit) || 50, 100)
 
     const downloads = await prisma.downloadHistory.findMany({
+      where: custom ? { downloadedAt: custom } : undefined,
       orderBy: { downloadedAt: 'desc' },
       take: limit
     })
@@ -1519,48 +1472,11 @@ export async function getRecentDownloads(req, res) {
 
 export async function getDownloadsTimeseries(req, res) {
   try {
-    const now = new Date()
-    const fromRaw = String(req.query.from || '').trim()
-    const toRaw = String(req.query.to || '').trim()
-
-    const toDate = toRaw ? new Date(`${toRaw}T23:59:59`) : now
-    const fromDate = fromRaw ? new Date(`${fromRaw}T00:00:00`) : new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000)
-
-    if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime())) {
-      return res.status(400).json({ error: 'invalid-dates' })
-    }
-
-    const diffMs = toDate.getTime() - fromDate.getTime()
-    const diffDays = diffMs / (24 * 60 * 60 * 1000)
-
-    let granularity, dateExpr, searchDateExpr
-    if (diffDays <= 1) {
-      granularity = 'hour'
-      dateExpr = "DATE_FORMAT(DATE_SUB(downloadedAt, INTERVAL 5 HOUR), '%Y-%m-%d %H:00:00')"
-      searchDateExpr = "DATE_FORMAT(DATE_SUB(createdAt, INTERVAL 5 HOUR), '%Y-%m-%d %H:00:00')"
-    } else if (diffDays <= 20) {
-      granularity = 'day'
-      dateExpr = 'DATE(DATE_SUB(downloadedAt, INTERVAL 5 HOUR))'
-      searchDateExpr = 'DATE(DATE_SUB(createdAt, INTERVAL 5 HOUR))'
-    } else if (diffDays <= 100) {
-      granularity = 'week'
-      dateExpr = "DATE(DATE_SUB(DATE_SUB(downloadedAt, INTERVAL 5 HOUR), INTERVAL WEEKDAY(DATE_SUB(downloadedAt, INTERVAL 5 HOUR)) DAY))"
-      searchDateExpr = "DATE(DATE_SUB(DATE_SUB(createdAt, INTERVAL 5 HOUR), INTERVAL WEEKDAY(DATE_SUB(createdAt, INTERVAL 5 HOUR)) DAY))"
-    } else {
-      granularity = 'month'
-      dateExpr = "DATE_FORMAT(DATE_SUB(downloadedAt, INTERVAL 5 HOUR), '%Y-%m-01')"
-      searchDateExpr = "DATE_FORMAT(DATE_SUB(createdAt, INTERVAL 5 HOUR), '%Y-%m-01')"
-    }
-
-    if (granularity === 'week') {
-      const day = fromDate.getDay();
-      const diff = fromDate.getDate() - day + (day === 0 ? -6 : 1); // Lunes
-      fromDate.setDate(diff);
-      fromDate.setHours(0, 0, 0, 0);
-    } else if (granularity === 'month') {
-      fromDate.setDate(1);
-      fromDate.setHours(0, 0, 0, 0);
-    }
+    const { from: fromRaw, to: toRaw } = req.query
+    const { fromDate, toDate, granularity, error } = buildDateRangeUtc5(fromRaw, toRaw, 30)
+    if (error) return res.status(400).json({ error })
+    const dateExpr = chartBucketSql(granularity, 'downloadedAt')
+    const searchDateExpr = chartBucketSql(granularity)
 
     const query = `
       SELECT ${dateExpr} as bucket,
@@ -1609,8 +1525,8 @@ export async function getDownloadsTimeseries(req, res) {
     const series = Object.values(seriesMap).sort((a, b) => a.date.localeCompare(b.date))
 
     return res.json({
-      from: fromDate.toISOString().slice(0, 10),
-      to: toDate.toISOString().slice(0, 10),
+      from: formatDateInUtc5(fromDate),
+      to: formatDateInUtc5(toDate),
       granularity,
       series,
     })
@@ -1622,8 +1538,9 @@ export async function getDownloadsTimeseries(req, res) {
 
 export async function getTrafficSources(req, res) {
   try {
-    const { from, to } = req.query
-    const { fromDate, toDate } = buildDateRangeUtc5(from, to)
+    const { from: fromRaw, to: toRaw } = req.query
+    const { fromDate, toDate, error } = buildDateRangeUtc5(fromRaw, toRaw, 30)
+    if (error) return res.status(400).json({ error })
 
     // Agrupar visitas (sesiones y visitantes únicos)
     const visitsQuery = `
@@ -1683,8 +1600,8 @@ export async function getTrafficSources(req, res) {
     }))
 
     return res.json({
-      from: fromDate.toISOString().slice(0, 10),
-      to: toDate.toISOString().slice(0, 10),
+      from: formatDateInUtc5(fromDate),
+      to: formatDateInUtc5(toDate),
       visits,
       registrations,
       payments

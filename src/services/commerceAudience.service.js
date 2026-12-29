@@ -1,6 +1,7 @@
 import { toCopAmountFromPayment } from '../utils/paymentCurrency.js'
 
 const QA_ASSET = 2147483647
+const ENGAGEMENT_ACTIONS = ['download_click', 'premium_offer_click', 'plan_selected', 'checkout_started']
 const DAY = 86400000
 const MAX_BUYERS = 150
 const MAX_DOWNLOADS = 20000
@@ -21,6 +22,40 @@ function channel(value) {
     bing: 'Bing', 'bing.com': 'Bing', yandex: 'Yandex', 'yandex.com': 'Yandex',
     'yandex.ru': 'Yandex', direct: 'direct',
   })[key] || 'other'
+}
+
+// La etiqueta UTM y el referente observado son datos independientes.
+const REFERRERS = [
+  ['internal', ['stlgratis.com', 'stl-hub.com']],
+  ['YouTube', ['youtube.com', 'youtu.be', 'youtube-nocookie.com']],
+  ['Facebook', ['facebook.com', 'fb.com', 'fb.watch']],
+  ['Instagram', ['instagram.com']],
+  ['Threads', ['threads.net', 'threads.com']],
+  ['Pinterest', ['pinterest.com', 'pinterest.es', 'pinterest.co.uk', 'pin.it']],
+  ['TikTok', ['tiktok.com']],
+  ['Bluesky', ['bsky.app']],
+  ['Mastodon', ['mastodon.social', 'mastodon.online']],
+  ['Tumblr', ['tumblr.com']],
+  ['Telegram', ['t.me', 'telegram.org', 'telegram.me']],
+  ['X', ['x.com', 'twitter.com', 't.co']],
+  ['Google', ['google.com', 'google.com.co', 'google.com.mx', 'google.es', 'google.com.br']],
+  ['Bing', ['bing.com']],
+  ['Yandex', ['yandex.com', 'yandex.ru']],
+  ['Reddit', ['reddit.com', 'redd.it']],
+  ['WhatsApp', ['whatsapp.com', 'wa.me']],
+]
+
+function referrerLabel(value) {
+  if (!value?.trim()) return 'none'
+  try {
+    const url = new URL(value)
+    if (!['http:', 'https:'].includes(url.protocol)) return 'other'
+    const host = url.hostname.replace(/\.$/, '')
+    for (const [label, domains] of REFERRERS) {
+      if (domains.some(domain => host === domain || host.endsWith('.' + domain))) return label
+    }
+  } catch { return 'other' }
+  return 'other'
 }
 
 async function salesFor(prisma, createdAt, buyers) {
@@ -70,16 +105,19 @@ async function salesFor(prisma, createdAt, buyers) {
 }
 
 function counters() {
-  return { clicks: 0, visits: 0, registrations: 0, payments: 0, cop: 0 }
+  return { clicks: 0, visits: 0, engaged: 0, registrations: 0, payments: 0, cop: 0 }
 }
 
 async function reels(prisma, createdAt) {
   const campaigns = [{ startsWith: 'reel-' }, { startsWith: 'reel_' }].map(utmCampaign => ({ utmCampaign }))
-  const [sales, clicks, visits, signups, intents] = await Promise.all([
+  // Plan y checkout pueden no tener modelo. El registro sintético de QA sí lleva un ID reservado.
+  const validEvents = { OR: [{ assetId: null }, { assetId: { not: QA_ASSET } }] }
+  const [sales, clicks, visits, signups, intents, actions, coverage] = await Promise.all([
     salesFor(prisma, createdAt, false),
     prisma.shortLinkClick.groupBy({ by: ['shortLinkId', 'source'], where: { createdAt }, _count: { _all: true } }),
     prisma.marketingVisit.groupBy({
-      by: ['utmSource', 'utmCampaign'], where: { createdAt, OR: campaigns }, _count: { _all: true },
+      by: ['utmSource', 'utmCampaign', 'sessionId', 'trackingReferrer'],
+      where: { createdAt, OR: campaigns }, _count: { _all: true },
     }),
     prisma.user.groupBy({
       by: ['utmSource', 'utmCampaign', 'reelId'],
@@ -89,6 +127,14 @@ async function reels(prisma, createdAt) {
       by: ['reelId'], where: { occurredAt: createdAt, eventName: 'premium_blocked',
         reelId: { not: null }, assetId: { not: QA_ASSET } }, _count: { _all: true },
     }),
+    prisma.commerceEvent.groupBy({
+      by: ['reelId', 'sessionId'],
+      where: {
+        eventName: { in: ENGAGEMENT_ACTIONS }, occurredAt: createdAt,
+        reelId: { gt: 0, lt: QA_ASSET }, sessionId: { not: null }, ...validEvents,
+      },
+    }),
+    prisma.commerceEvent.aggregate({ where: validEvents, _min: { occurredAt: true } }),
   ])
   const links = clicks.length ? await prisma.shortLink.findMany({
     where: { id: { in: clicks.map(c => c.shortLinkId) }, refType: 'reel' },
@@ -101,11 +147,16 @@ async function reels(prisma, createdAt) {
     if (!rows.has(id)) rows.set(id, { id, ...counters(), blocks: 0, channels: new Map() })
     return rows.get(id)
   }
-  function add(id, network, metric, count) {
+  function add(id, network, metric, count, referrer) {
     if (!id) return
     const row = getRow(id)
-    if (!row.channels.has(network)) row.channels.set(network, { network, ...counters() })
-    row.channels.get(network)[metric] += count
+    if (!row.channels.has(network)) row.channels.set(network, { network, ...counters(), referrers: {} })
+    const entry = row.channels.get(network)
+    entry[metric] += count
+    if (metric === 'visits') {
+      const label = referrerLabel(referrer)
+      entry.referrers[label] = (entry.referrers[label] || 0) + count
+    }
     row[metric] += count
     totals[metric] += count
   }
@@ -119,7 +170,22 @@ async function reels(prisma, createdAt) {
     }
     add(idOf(link.refId), channel(c.source), 'clicks', c._count._all)
   }
-  for (const visit of visits) add(reelOf(visit), channel(visit.utmSource), 'visits', visit._count._all)
+  // Cruzar en memoria los grupos filtrados por fecha. Ninguna tabla tiene índice por sessionId.
+  // Los identificadores de sesión se usan únicamente aquí y no se devuelven al cliente.
+  const active = new Map()
+  for (const { reelId, sessionId } of actions) {
+    if (idOf(reelId) && sessionId) active.set(reelId + ':' + sessionId, { reelId, network: null })
+  }
+  for (const visit of visits) {
+    const id = reelOf(visit)
+    const network = channel(visit.utmSource)
+    add(id, network, 'visits', visit._count._all, visit.trackingReferrer)
+    const match = id && visit.sessionId && active.get(id + ':' + visit.sessionId)
+    if (match) match.network = match.network && match.network !== network ? 'other' : network
+  }
+  for (const { reelId, network } of active.values()) {
+    if (network) add(reelId, network, 'engaged', 1)
+  }
   for (const signup of signups) {
     const network = signup.reelId && reelOf({ utmCampaign: signup.utmCampaign }) !== signup.reelId
       ? 'other' : channel(signup.utmSource)
@@ -145,7 +211,7 @@ async function reels(prisma, createdAt) {
   const items = [...rows.values()].map(row => ({
     ...row, channels: [...row.channels.values()].sort((a, b) => b.visits - a.visits || b.clicks - a.clicks),
   })).sort((a, b) => b.payments - a.payments || b.visits - a.visits || b.clicks - a.clicks || b.id - a.id)
-  return { totals, items }
+  return { totals, items, trackingSince: coverage._min.occurredAt }
 }
 
 async function buyers(prisma, createdAt) {

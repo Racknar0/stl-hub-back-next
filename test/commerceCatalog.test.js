@@ -96,3 +96,69 @@ test('demanda agrupa temas por clics sin convertir etiquetas compartidas en cons
   assert.equal(result.totals.searches, 0)
   assert.deepEqual(result.topics[0], { ...tag, clicks: 8, models: 2 })
 })
+
+test('modelos conserva el indicio al cruzar medianoche, salvo que haya otra compra antes del enlace', async () => {
+  const end = new Date('2026-12-04T05:00Z')
+  const start = new Date('2026-12-03T05:00Z')
+  const now = new Date('2026-12-04T14:00Z')
+  const period = { gte: start, lt: end }
+  const prisma = {
+    payment: {
+      findMany: async ({ where }) => {
+        assert.deepEqual(where.createdAt, period)
+        return [p, { ...p, id: 2, userId: 13 }]
+      },
+      groupBy: async ({ where }) => {
+        assert.equal(where.status, 'COMPLETED')
+        assert.deepEqual(where.createdAt, { gte: end, lt: now })
+        return [{ userId: 12, _min: { createdAt: end } }]
+      },
+    },
+    paymentAttempt: { findMany: async () => [] },
+    commerceEvent: { groupBy: async ({ where }) => {
+      assert.deepEqual(where.occurredAt, period)
+      return []
+    } },
+    downloadHistory: {
+      groupBy: async ({ where }) => {
+        assert.deepEqual(where.downloadedAt, period)
+        return []
+      },
+      findMany: async ({ where }) => {
+        assert.deepEqual(where.downloadedAt, { gte: start, lt: now })
+        return [{ ...link, downloadedAt: end }, { ...link, downloadedAt: end, userId: 13 }]
+      },
+    },
+    asset: { findMany: async () => [] },
+  }
+  const data = await getCatalog(prisma, { start, end, now }, 'models')
+  assert.deepEqual(data.totals, { direct: 0, inferred: 1, unknown: 1, cop: 0, blocked: 0 })
+  assert.equal(data.rows[0].requests, 0)
+})
+
+test('demanda compara días colombianos completos y acota eventos recientes al instante de consulta', async () => {
+  const calendarEnd = new Date('2027-01-02T05:00Z')
+  const now = new Date('2027-01-01T15:30Z')
+  const day = 86400000
+  for (const length of [1, 3, 7, 15, 31]) {
+    const start = new Date(+calendarEnd - length * day)
+    const prevStart = new Date(+start - length * day)
+    const periods = [], archive = []
+    const prisma = {
+      searchEvent: { groupBy: ({ where }) => { periods.push(where.createdAt); return [] } },
+      searchDaily: { groupBy: ({ where }) => { archive.push(where.day); return [] } },
+      searchClick: { groupBy: ({ where }) => {
+        assert.deepEqual(where.createdAt, { gte: start, lt: now })
+        return []
+      } },
+      $transaction: async batches => batches,
+    }
+    await getCatalog(prisma, { start, end: now, now, calendarEnd, prevStart }, 'demand')
+    const current = { gte: start, lt: now }
+    const prior = { gte: prevStart, lt: start }
+    assert.deepEqual(periods, [current, current, prior, prior])
+    assert.deepEqual(archive[0].lt, new Date('2027-01-02T00:00Z'))
+    assert.deepEqual(archive[1].lt, archive[0].gte)
+    for (const window of archive) assert.equal(window.lt - window.gte, length * day)
+  }
+})

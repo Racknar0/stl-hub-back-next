@@ -81,7 +81,7 @@ function summarize(sales, users, firstPurchases, start, end) {
   }
 }
 
-function timeSeries(sales, users, { start, end }) {
+function timeSeries(sales, users, { start, end, calendarEnd = end }) {
   const day = new Map(), week = new Map(), month = new Map()
   const bucket = (map, date) => {
     if (!map.has(date)) map.set(date, { date, sales: 0, registrations: 0, grossCop: 0, grossUsd: 0 })
@@ -94,7 +94,8 @@ function timeSeries(sales, users, { start, end }) {
       bucket(day, key), bucket(week, localDay(date - weekday * DAY)), bucket(month, key.slice(0, 7) + '-01'),
     ]
   }
-  for (let date = +start; date < +end; date += DAY) points(date)
+  // Al consultar justo a medianoche, hoy todavía debe aparecer con valor cero.
+  for (let date = +start; date < +calendarEnd; date += DAY) points(date)
   for (const user of users) {
     if (during(user.createdAt, start, end)) for (const item of points(user.createdAt)) item.registrations++
   }
@@ -242,9 +243,9 @@ function balance(grossCop, expensesCop) {
   return { grossCop, expensesCop, netCop, margin: netCop == null ? null : percent(netCop, grossCop) }
 }
 
-async function profit(db, { start, end, now }) {
+async function profit(db, { start, end, calendarEnd = end, now }) {
   const from = monthStart(localMonth(start))
-  const to = nextMonth(monthStart(localMonth(+end - 1)))
+  const to = nextMonth(monthStart(localMonth(+calendarEnd - 1)))
   const rate = referenceRate()
   const [payments, expenses] = await Promise.all([
     receipts(db, [[from, to > now ? now : to]], rate),
@@ -276,7 +277,15 @@ async function profit(db, { start, end, now }) {
     coveredMonths, recordedCop, sales: payments.length,
     ...balance(sum(months, 'grossCop'), coveredMonths && coveredMonths === months.length ? recordedCop : null),
   }
-  return { months, totals, rate }
+  // El detalle conserva meses calendario. Solo se descuentan gastos del rango
+  // elegido si abarca meses enteros ya cerrados y todos tienen gastos registrados.
+  const sales = payments.filter(p => during(p.createdAt, start, end))
+  const fullMonths = +start === +from && +end === +to && to <= now
+  const selected = {
+    sales: sales.length, grossUsd: sum(sales, 'grossUsd'), fullMonths,
+    ...balance(sum(sales, 'grossCop'), fullMonths ? totals.expensesCop : null),
+  }
+  return { selected, months, totals, rate }
 }
 
 export async function getOverview(prisma, range, tab) {

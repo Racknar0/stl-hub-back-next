@@ -51,6 +51,8 @@ async function salesFor(prisma, range) {
   })
   if (!payments.length) return { sales: [], partial: false }
   const selected = payments.slice(0, MAX_PAYMENTS)
+  // La primera solicitud es una pista de las 24 h posteriores, incluso al cruzar medianoche.
+  const until = new Date(Math.min(+range.end + DAY, range.now?.getTime() ?? Infinity))
   const [attempts, downloads] = await Promise.all([
     prisma.paymentAttempt.findMany({
       where: { paymentId: { in: selected.map(p => p.id) }, status: 'APPROVED' },
@@ -60,14 +62,24 @@ async function salesFor(prisma, range) {
     prisma.downloadHistory.findMany({
       where: {
         userId: { in: [...new Set(selected.map(p => p.userId))] },
-        downloadedAt: interval(range.start, new Date(+range.end + DAY)),
+        downloadedAt: interval(range.start, until),
       },
       select: { userId: true, assetId: true, downloadedAt: true },
       orderBy: [{ downloadedAt: 'asc' }, { id: 'asc' }], take: MAX_DOWNLOADS + 1,
     }),
   ])
+  // Una recompra posterior al cierre puede separar el pago de la descarga.
+  // Solo se usa como límite de atribución, nunca se suma al informe.
+  const candidates = downloads.slice(0, MAX_DOWNLOADS)
+  const laterUsers = [...new Set(candidates.filter(d => d.downloadedAt >= range.end).map(d => d.userId))]
+  const following = laterUsers.length ? await prisma.payment.groupBy({
+    by: ['userId'], _min: { createdAt: true },
+    where: { status: 'COMPLETED', userId: { in: laterUsers }, createdAt: interval(range.end, until) },
+  }) : []
+  const nextSale = new Map(following.map(p => [p.userId, p._min.createdAt]))
+  const eligible = candidates.filter(d => !nextSale.has(d.userId) || d.downloadedAt < nextSale.get(d.userId))
   return {
-    sales: classifySales(selected, attempts, downloads.slice(0, MAX_DOWNLOADS)),
+    sales: classifySales(selected, attempts, eligible),
     partial: payments.length > MAX_PAYMENTS || downloads.length > MAX_DOWNLOADS,
   }
 }
@@ -144,7 +156,7 @@ async function models(prisma, range) {
 }
 
 // Misma instantánea para no duplicar búsquedas si se archivan durante una lectura.
-function queries(prisma, start, end) {
+function queries(prisma, start, end, calendarEnd = end) {
   const createdAt = interval(start, end)
   const options = { by: ['queryNormNoAccents'], _count: { id: true },
     orderBy: { _count: { id: 'desc' } }, take: MAX_GROUPS + 1 }
@@ -152,7 +164,8 @@ function queries(prisma, start, end) {
     prisma.searchEvent.groupBy({ ...options, where: { createdAt }, _sum: { clickCount: true } }),
     prisma.searchEvent.groupBy({ ...options, where: { createdAt, resultCount: 0 } }),
     prisma.searchDaily.groupBy({
-      by: ['queryNorm'], where: { day: interval(localDay(start), localDay(end)) },
+      // El archivo conserva fechas de Bogotá sin hora, incluso si el día de hoy está incompleto.
+      by: ['queryNorm'], where: { day: interval(localDay(start), localDay(calendarEnd)) },
       _sum: { searches: true, emptyCount: true, clickCount: true },
       orderBy: { _sum: { searches: 'desc' } }, take: MAX_GROUPS + 1,
     }),
@@ -230,7 +243,7 @@ export async function getCatalog(prisma, range, tab) {
   if (tab === 'models') return models(prisma, range)
   if (tab !== 'demand') throw new Error('Unknown catalog report')
   const groups = await prisma.$transaction([
-    ...queries(prisma, range.start, range.end), ...queries(prisma, range.prevStart, range.start),
+    ...queries(prisma, range.start, range.end, range.calendarEnd), ...queries(prisma, range.prevStart, range.start),
   ], { isolationLevel: 'RepeatableRead' })
   const topics = await clickedTopics(prisma, range)
   return { ...combineDemand(groups.slice(0, 3), groups.slice(3)), topics }

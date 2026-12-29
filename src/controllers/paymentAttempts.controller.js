@@ -97,15 +97,25 @@ export async function recordPaymentAttemptEvent(req, res) {
   }
 }
 
+// Fechas del panel por calendario de Bogotá. Sin filtros se conservan los últimos siete días.
+export function attemptDateRange({ from, to }, now = new Date()) {
+  const day = 86400000;
+  const midnight = value => {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
+    const date = new Date(value + 'T00:00:00-05:00');
+    return Number.isFinite(+date) && date.toISOString().slice(0, 10) === value ? +date : NaN;
+  };
+  const start = from ? midnight(from) : +now - 7 * day;
+  const end = to ? midnight(to) + day : +now + 1;
+  return start < end ? { gte: new Date(start), lt: new Date(end) } : null;
+}
+
 // GET /api/payments/attempts — listado para administración (solo admin).
 export async function listPaymentAttempts(req, res) {
   try {
     const now = new Date();
-    const fromRaw = String(req.query.from || '').trim();
-    const toRaw = String(req.query.to || '').trim();
-    const toDate = toRaw ? new Date(`${toRaw}T23:59:59`) : now;
-    const fromDate = fromRaw ? new Date(`${fromRaw}T00:00:00`) : new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-    if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime())) {
+    const createdAt = attemptDateRange(req.query, now);
+    if (!createdAt) {
       return res.status(400).json({ error: 'invalid-dates' });
     }
 
@@ -114,7 +124,7 @@ export async function listPaymentAttempts(req, res) {
 
     const attempts = await prisma.paymentAttempt.findMany({
       where: {
-        createdAt: { gte: fromDate, lte: toDate },
+        createdAt,
         ...(PROVIDERS.has(provider) ? { provider } : {}),
       },
       orderBy: { createdAt: 'desc' },
@@ -136,8 +146,8 @@ export async function listPaymentAttempts(req, res) {
     });
 
     return res.json({
-      from: fromDate.toISOString(),
-      to: toDate.toISOString(),
+      from: createdAt.gte.toISOString(),
+      to: new Date(+createdAt.lt - 1).toISOString(),
       total: items.length,
       summary,
       items,

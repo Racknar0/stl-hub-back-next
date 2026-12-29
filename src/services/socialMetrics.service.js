@@ -8,6 +8,7 @@ import bluesky from './bluesky.service.js';
 import tumblr from './tumblr.service.js';
 import mastodon from './mastodon.service.js';
 import pinterestService from './pinterest.service.js';
+import { bogotaDay } from '../utils/reelOriginals.js';
 import { listFacebookPages, listInstagramAccounts, facebookReelMetrics, instagramMediaMetrics } from './metaReels.service.js';
 
 const prisma = new PrismaClient();
@@ -44,6 +45,11 @@ async function pool(items, limit, fn) {
 }
 
 const ymd = (d) => new Date(d).toISOString().slice(0, 10);
+// Pinterest recibe fechas sin hora. Las consultas del panel envían el desfase de Bogotá.
+export function pinterestAccountDays(from, to, now = new Date()) {
+  const day = [from, to].every(value => typeof value === 'string' && value.endsWith('-05:00')) ? bogotaDay : ymd;
+  return [day(from), day(Math.min(+new Date(to), +now))];
+}
 const EMPTY = { views: null, reach: null, likes: null, comments: null, shares: null, saves: null, clicks: null, avgWatchSec: null, totalWatchSec: null };
 
 /**
@@ -194,8 +200,7 @@ export async function getSocialMetrics({ from, to, networks = null, fresh = fals
   let pinterest = null;
   if (want('pinterest')) {
     try {
-      const startDay = ymd(start);
-      const endDay = ymd(end > new Date() ? new Date() : end);
+      const [startDay, endDay] = pinterestAccountDays(from, to);
       const [acct, pins] = await Promise.all([
         cached(`pinacct:${startDay}:${endDay}`, () => pinterestService.getAccountAnalytics(startDay, endDay), fresh, ages),
         prisma.pinterestPinQueue.count({ where: { status: 'PUBLISHED', scheduledAt: { gte: start, lte: end } } }),

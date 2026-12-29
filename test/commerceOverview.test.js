@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { getOverview } from '../src/services/commerceOverview.service.js'
-import { commerceRange } from '../src/utils/commerceRange.js'
+import { commerceQueryRange, commerceRange } from '../src/utils/commerceRange.js'
 
 const at = value => new Date(value + 'Z')
 const now = at('2026-12-03T17:00:00')
@@ -29,13 +29,15 @@ function fixture({ payments = [], users = [], attempts = [], events = [], expens
       ? where.paymentId.in.includes(t.paymentId) : within(t.createdAt, where.createdAt)) },
     commerceEvent: { findMany: async ({ where }) => {
       assert.equal(where.OR[1].assetId.not, 2147483647)
-      return events.filter(e => where.eventName.in.includes(e.eventName) && within(e.occurredAt, where.occurredAt))
+      return events.filter(e => e.assetId !== where.OR[1].assetId.not && e.journeyId != null &&
+        where.eventName.in.includes(e.eventName) && within(e.occurredAt, where.occurredAt))
     } },
     monthlyExpense: { findMany: async () => expenses },
     $queryRaw: async (sql, start, end, qa) => {
       assert.equal(qa, 2147483647)
-      return [{ events: BigInt(events.length), journeys: BigInt(new Set(events.map(e => e.journeyId)).size),
-        firstEvent: events.at(0)?.occurredAt || null, lastEvent: events.at(-1)?.occurredAt || null }]
+      const rows = events.filter(e => e.assetId !== qa && e.occurredAt >= start && e.occurredAt < end)
+      return [{ events: BigInt(rows.length), journeys: BigInt(new Set(rows.map(e => e.journeyId).filter(Boolean)).size),
+        firstEvent: rows.at(0)?.occurredAt || null, lastEvent: rows.at(-1)?.occurredAt || null }]
     },
   }
 }
@@ -152,4 +154,111 @@ test('comercio: los meses sin costes no equivalen a meses rentables y la falta d
   assert.equal(f.sales, 1)
   assert.ok(f.stages.every(s => !s.count && s.rate === null))
   await assert.rejects(getOverview(db, week, 'bad-tab'), RangeError)
+})
+
+test('hoy, ayer y tres días usan los mismos pagos en Resumen, Embudo y Rentabilidad sin prorratear gastos', async () => {
+  const payments = [
+    payment(1, 1, '2026-12-01T04:59:59.999', 3),
+    payment(2, 1, '2026-12-01T05:00:00', 5),
+    payment(3, 2, '2026-12-03T04:59:59.999', 7),
+    payment(4, 3, '2026-12-03T05:00:00', 9),
+    payment(5, 4, '2026-12-03T17:00:01', 11),
+  ]
+  const db = fixture({
+    payments,
+    expenses: [{ name: 'VPS', recurring: true, amountCop: 40000, startMonth: '2026-11' }],
+    events: payments.map(p => ({ occurredAt: p.createdAt, journeyId: 'j' + p.id, eventName: 'pricing_view' })),
+    attempts: payments.map(p => ({
+      createdAt: p.createdAt, journeyId: 'j' + p.id, userId: p.userId, status: 'APPROVED', paymentId: p.id,
+    })),
+  })
+  for (const [period, usd, previous, count] of [['today', 9, 7, 1], ['yesterday', 7, 5, 1], ['3', 21, 3, 3]]) {
+    const range = commerceQueryRange(commerceRange(period, now))
+    const report = await getOverview(db, range, 'overview')
+    const funnel = await getOverview(db, range, 'funnel')
+    const profit = await getOverview(db, range, 'profit')
+    assert.equal(report.current.grossUsd, usd)
+    assert.equal(report.previous.grossUsd, previous)
+    assert.equal(report.goal.usd, 21)
+    assert.equal(report.series.day.length, range.days)
+    assert.equal(report.current.sales, count)
+    assert.equal(funnel.sales, count)
+    assert.equal(funnel.attempts.total, count)
+    assert.equal(funnel.directStages[0].count, count)
+    assert.equal(funnel.coverage.events, count)
+    assert.deepEqual(profit.selected, {
+      grossCop: report.current.grossCop, grossUsd: usd, sales: count,
+      fullMonths: false, expensesCop: null, netCop: null, margin: null,
+    })
+    assert.equal(profit.months[0].grossCop, 21 * 4100)
+    assert.equal(profit.totals.expensesCop, 40000)
+  }
+})
+
+test('rango histórico entre meses respeta las fechas locales y conserva la meta del mes actual', async () => {
+  const range = commerceRange('custom', now, { from: '2026-10-31', to: '2026-11-01' })
+  const db = fixture({
+    payments: [
+      payment(1, 1, '2026-10-31T04:59:59.999', 4),
+      payment(2, 1, '2026-10-31T05:00:00', 6),
+      payment(3, 2, '2026-11-02T04:59:59.999', 7),
+      payment(4, 3, '2026-11-02T05:00:00', 8),
+      payment(5, 4, '2026-12-01T05:00:00', 12),
+    ],
+    users: [
+      { id: 2, createdAt: at('2026-11-02T04:59:00') },
+      { id: 3, createdAt: at('2026-11-02T05:00:00') },
+    ],
+    expenses: [{ name: 'VPS', recurring: true, amountCop: 5000, startMonth: '2026-10' }],
+  })
+  const report = await getOverview(db, range, 'overview')
+  assert.equal(report.goal.month, '2026-12')
+  assert.equal(report.goal.usd, 12)
+  assert.equal(report.previous.grossUsd, 4)
+  assert.equal(report.current.grossUsd, 13)
+  assert.equal(report.current.returningBuyers, 1)
+  assert.equal(report.current.converted, 1)
+  assert.deepEqual(report.series.day.map(p => [p.date, p.grossUsd]), [['2026-10-31', 6], ['2026-11-01', 7]])
+  assert.equal((await getOverview(db, range, 'funnel')).sales, 2)
+  const profit = await getOverview(db, range, 'profit')
+  assert.equal(profit.selected.grossCop, 13 * 4100)
+  assert.equal(profit.selected.margin, null)
+  assert.equal(profit.totals.grossCop, 25 * 4100)
+  assert.equal(profit.totals.recordedCop, 10000)
+})
+
+test('el margen del rango exige meses completos cerrados con todos sus gastos registrados', async () => {
+  const payments = [payment(1, 1, '2026-12-01T04:59:59.999', 100000, 'COP')]
+  const expenses = [{ name: 'VPS', recurring: true, amountCop: 30000, startMonth: '2026-11' }]
+  const db = fixture({ payments, expenses })
+  const profit = (from, to) => getOverview(db, commerceRange('custom', now, { from, to }), 'profit')
+  const november = await profit('2026-11-01', '2026-11-30')
+  assert.equal(november.selected.fullMonths, true)
+  assert.equal(november.selected.expensesCop, 30000)
+  assert.equal(november.selected.netCop, 70000)
+  assert.equal(november.selected.margin, 70)
+  const missing = await profit('2026-10-01', '2026-11-30')
+  assert.equal(missing.selected.fullMonths, true)
+  assert.equal(missing.selected.expensesCop, null)
+  assert.equal(missing.selected.netCop, null)
+  assert.equal(missing.selected.margin, null)
+  const partial = await profit('2026-11-02', '2026-11-30')
+  assert.equal(partial.selected.fullMonths, false)
+  assert.equal(partial.selected.netCop, null)
+  const lastDay = at('2026-12-31T17:00:00')
+  const ongoing = await getOverview(db, commerceRange('month', lastDay), 'profit')
+  assert.equal(ongoing.selected.fullMonths, false)
+  assert.equal(ongoing.selected.expensesCop, null)
+})
+
+test('a medianoche de Bogotá se conserva el punto y el mes de hoy aunque aún no haya actividad', async () => {
+  const midnight = at('2026-12-01T05:00:00')
+  const range = commerceQueryRange(commerceRange('today', midnight))
+  const db = fixture()
+  const report = await getOverview(db, range, 'overview')
+  assert.deepEqual(report.series.day.map(p => [p.date, p.sales]), [['2026-12-01', 0]])
+  const profit = await getOverview(db, range, 'profit')
+  assert.deepEqual(profit.months.map(m => m.month), ['2026-12'])
+  assert.equal(profit.selected.fullMonths, false)
+  assert.equal(profit.selected.grossCop, 0)
 })
