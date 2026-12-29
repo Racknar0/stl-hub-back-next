@@ -34,6 +34,7 @@ import {
 import { inspectBatchQrImage, blurBatchQrImage } from '../services/batchQrDetector.service.js'
 import { inspectBatchPhotoImage } from '../services/batchPhotoOcr.service.js'
 import { coverFirst, riskFor } from '../services/batchPhotoPolicy.js'
+import { telegramFolderFromPhotos } from '../services/batchSourceFolder.js'
 import { batchQrReviewRequired, getValidatedBatchQrReview, queueBatchQrReview } from '../services/batchQrReview.service.js'
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js'
 import { runCmd, attachAutoAcceptTerms, safeMkdir } from '../utils/megaCmd.js'
@@ -1262,6 +1263,7 @@ async function prepareItemForMain(item, updateItem, artifacts = {}) {
   if (!fs.existsSync(folderPath)) {
     const altPath = path.join(TELEGRAM_DIR, batchFolder?.folderName || '', item.folderName)
     if (fs.existsSync(altPath)) folderPath = altPath
+    else folderPath = telegramFolderFromPhotos(TELEGRAM_DIR, batchFolder?.folderName, item) || folderPath
   }
   const friendlyName = item.title || item.folderName || `item-${item.id}`
   const titleForSlug = ensurePrefixedTitle(friendlyName)
