@@ -27,6 +27,8 @@ Registra hora, canal, nombres, tamaños, identificadores, carpetas existentes y 
 3. Compara la galería con los candidatos de Similares publicados. Prioriza pose, base, escultura y contenido del paquete. El porcentaje por sí solo no basta. Conserva distintas versiones o escalas y señala las dudas. No borres el modelo del catálogo.
 4. Desde /var/www/backend importa el informe privado por stdin con node scripts/import-batch-codex.js. Formato JSON {"report":"lote-AAAAMMDD-inicio-fin","rows":[{"id":123,"state":"review","reason":"Escala distinta","candidateId":456,"folder":"Carpeta exacta","title":"Título"}]}. Usa clear si no hay duplicado y review para dudosos y copias confirmadas. archive solo documenta descartes históricos ya retirados. La importación preserva decisiones previas.
 5. Para duplicados nuevos confirmados usa la decisión discard en POST /api/batch-imports/items/:id/codex con la versión de la cola. Es reversible. Omite el descartado en todas las etapas siguientes. No reemplaces decisiones humanas. Verifica los contadores y las carpetas.
+6. Si quedan dudosos, avisa al usuario en cuanto los separes. Indica el total real del filtro de Upload Batch, cuántos son nuevos y cuántos venían de antes. Facilita una lista por lote con motivos y fichas para comparar. Distingue posibles duplicados de bloqueos de foto, contenido y permisos.
+7. En Dudosos, «Conservar todos» afecta a los borradores del filtro y se puede deshacer en grupo. No aprueba QR ni inicia la subida. Cuando el usuario confirme que ya revisó el lote, vuelve a consultar los estados y versiones. Respeta los descartes y las excepciones expresas. Si también autorizó subir, continúa con los aptos.
 
 ## 4. Fotos y QR
 
