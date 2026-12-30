@@ -113,6 +113,95 @@ test('comercio: el embudo respeta secuencia, modelo y recorrido y exige confirma
   assert.equal(JSON.stringify(r).includes('journeyId'), false)
 })
 
+test('embudo flexible: registro, acceso, ficha, precios y chat sin exigir bloqueos ni clics en ofertas', async () => {
+  const events = []
+  const add = (journeyId, eventName, extra = {}) => events.push({
+    journeyId, eventName, occurredAt: at('2026-12-02T08:00:00'), ...extra,
+  })
+  for (const id of ['registration', 'login', 'model', 'chat']) add(id, 'model_view', { assetId: 9 })
+  add('registration', 'login_required', { assetId: 9 })
+  add('registration', 'registration_completed')
+  add('registration', 'login_completed')
+  add('login', 'login_completed')
+  add('login', 'login_completed')
+  add('model', 'login_required', { assetId: 9 })
+  add('model', 'download_opened', { assetId: 9 })
+  add('model', 'download_opened', { assetId: 9 })
+  add('direct', 'pricing_view')
+  for (const id of ['registration', 'login', 'model', 'direct']) add(id, 'plan_selected')
+  add('chat', 'plan_selected', { surface: 'chat' })
+  add('chat', 'checkout_started', { surface: 'chat' })
+  add('chat', 'purchase')
+  add('no-checkout', 'plan_selected', { surface: 'chat' })
+  add('no-checkout', 'checkout_started', { surface: 'chat' })
+  add('no-checkout', 'purchase')
+  add('no-checkout', 'model_view', { assetId: 10 })
+  add('qa', 'plan_selected', { intentAssetId: 2147483647 })
+  add('qa', 'checkout_started', { originAssetId: 2147483647 })
+  add('direct', 'registration_completed', { occurredAt: at('2026-12-02T08:04:00') })
+
+  const attempts = ['registration', 'login', 'model', 'chat', 'direct', 'lost-event', 'missing', null]
+    .map((journeyId, i) => ({
+      journeyId, createdAt: at('2026-12-02T08:01:00'), userId: i + 1, paymentId: i + 10, status: 'APPROVED',
+    }))
+  const payments = attempts.map(a => payment(a.paymentId, a.userId, '2026-12-02T08:03:00'))
+  const users = [{ id: 6, journeyId: 'lost-event', createdAt: at('2026-12-02T08:00:00') }]
+  const r = await getOverview(fixture({ events, users, attempts, payments }), week, 'funnel')
+  assert.deepEqual(r.stages.map(s => s.count), [5, 0, 0, 0, 0, 0, 0, 0])
+  assert.deepEqual(r.flexibleStages.map(s => [s.key, s.count]), [
+    ['model_view', 5], ['plan_selected', 4], ['checkout', 4], ['purchase', 4],
+  ])
+  assert.deepEqual(r.directStages.map(s => s.count), [1, 1, 1, 1])
+  assert.deepEqual(r.routes, [
+    { key: 'chat', journeys: 2, checkouts: 1, sales: 1 },
+    { key: 'registration', journeys: 2, checkouts: 2, sales: 2 },
+    { key: 'login', journeys: 1, checkouts: 1, sales: 1 },
+    { key: 'model', journeys: 1, checkouts: 1, sales: 1 },
+    { key: 'direct', journeys: 1, checkouts: 1, sales: 1 },
+    { key: 'unknown', journeys: 1, checkouts: 1, sales: 2 },
+  ])
+  assert.equal(r.signals.logins, 2)
+  assert.equal(r.signals.opened, 1)
+  assert.equal(r.routes.reduce((n, row) => n + row.sales, 0), r.sales)
+  assert.ok(!JSON.stringify(r).includes('journeyId'))
+})
+
+test('ventas: reintentos y confirmaciones duplicadas no duplican órdenes ni asignan ventas ambiguas', async () => {
+  const purchase = (id, userId, externalOrderId) => ({
+    ...payment(id, userId, '2026-12-02T08:05:00'), provider: 'PAYPAL', externalOrderId,
+  })
+  const payments = [
+    purchase(1, 1, 'one'), purchase(2, 1, 'one'), purchase(3, 1, 'two'),
+    purchase(4, 2, 'conflict'), purchase(5, 2, 'shared'), purchase(6, 3, 'shared'),
+    purchase(7, 1, 'before-range'), purchase(8, 1, 'wrong-owner'), purchase(9, 1, 'wrong-date'),
+    { ...purchase(10, 1, 'refund'), status: 'REFUNDED' },
+  ]
+  const link = (paymentId, userId, extra = {}) => ({
+    paymentId, userId, journeyId: 'a', status: 'APPROVED', createdAt: at('2026-12-02T08:04:00'), ...extra,
+  })
+  const before = at('2026-11-24T08:04:00')
+  const attempts = [
+    link(2, 1), link(2, 1), link(3, 1), link(4, 2), link(4, 2, { journeyId: 'b', createdAt: before }),
+    link(5, 2), link(6, 3), link(7, 1, { createdAt: before }), link(8, 3),
+    link(9, 1, { createdAt: at('2026-12-02T08:06:00') }), link(10, 1),
+  ]
+  const events = ['model_view', 'plan_selected'].map(eventName => ({
+    journeyId: 'a', assetId: 123, eventName, occurredAt: at('2026-12-02T08:00:00'),
+  }))
+  const db = fixture({ events, attempts, payments })
+  const r = await getOverview(db, week, 'funnel')
+  assert.equal(r.sales, 7)
+  assert.deepEqual(r.routes.find(row => row.key === 'model'), { key: 'model', journeys: 1, checkouts: 1, sales: 2 })
+  assert.equal(r.routes.find(row => row.key === 'unknown').sales, 5)
+  assert.equal(r.flexibleStages.at(-1).count, 1)
+  assert.equal(r.coverage.linkedSales, 3)
+  const report = await getOverview(db, week, 'overview')
+  assert.deepEqual(report.coverage, r.coverage)
+  assert.equal(report.current.sales, r.sales)
+  assert.equal(report.current.grossUsd, 49)
+  assert.equal((await getOverview(db, week, 'profit')).selected.grossUsd, 49)
+})
+
 test('comercio: cuenta meses calendario, fijos inclusivos y gastos puntuales una sola vez', async () => {
   const db = fixture({
     payments: [payment(1, 1, '2026-11-01T05:00:00', 100000, 'COP')],

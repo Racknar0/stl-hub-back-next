@@ -1,4 +1,5 @@
 import { toCopAmountFromPayment } from '../utils/paymentCurrency.js'
+import { receiptAttempts, uniqueReceipts } from '../utils/commerceReceipts.js'
 
 const QA_ASSET = 2147483647
 const ENGAGEMENT_ACTIONS = ['download_click', 'premium_offer_click', 'plan_selected', 'checkout_started']
@@ -59,32 +60,32 @@ function referrerLabel(value) {
 }
 
 async function salesFor(prisma, createdAt, buyers) {
-  const payments = await prisma.payment.findMany({
+  const payments = uniqueReceipts(await prisma.payment.findMany({
     where: { createdAt, status: 'COMPLETED' },
     select: {
-      id: true, userId: true, createdAt: true, amount: true, currency: true, rawResponse: true,
+      id: true, provider: true, externalOrderId: true, userId: true, createdAt: true, amount: true, currency: true, rawResponse: true,
       utmCampaign: true, utmSource: true, planType: true,
       ...(buyers && { user: { select: { createdAt: true, utmSource: true } } }),
     },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-  })
+  }))
   if (!payments.length) return []
   const attempts = await prisma.paymentAttempt.findMany({
-    where: { paymentId: { in: payments.map(p => p.id) }, status: 'APPROVED' },
+    where: { paymentId: { in: payments.flatMap(p => p.paymentIds) }, status: 'APPROVED' },
     orderBy: { id: 'asc' },
     select: {
       paymentId: true, userId: true, reelId: true, utmSource: true, utmCampaign: true,
-      intentAssetId: true, originAssetId: true, journeyId: true, paidAt: true,
+      intentAssetId: true, originAssetId: true, journeyId: true, paidAt: true, createdAt: true,
     },
   })
   const linked = new Map()
-  for (const a of attempts) {
+  for (const a of receiptAttempts(payments, attempts)) {
     if (!linked.has(a.paymentId)) linked.set(a.paymentId, [])
     linked.get(a.paymentId).push(a)
   }
   // Un pago con intentos contradictorios sigue siendo una sola venta sin atribución definitiva.
   return payments.map(p => {
-    const valid = (linked.get(p.id) || []).filter(a => a.userId === p.userId)
+    const valid = (linked.get(p.id) || []).filter(a => a.userId != null && a.userId === p.userId && !(a.createdAt > p.createdAt))
     const unique = read => {
       const candidates = new Set(valid.map(read).filter(Boolean))
       return candidates.size === 1 ? [...candidates][0] : null

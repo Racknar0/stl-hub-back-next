@@ -1,7 +1,7 @@
 // Seguimiento de intentos de pago (PayPal / MercadoPago).
 // Todas las funciones son "best effort": nunca deben romper el flujo de cobro,
 // por eso capturan sus propios errores y solo los registran en consola.
-import { getCommerceContext } from './commerce.js';
+import { getCommerceContext, getConversionContext } from './commerce.js';
 
 const FINAL_LOCKED = new Set(['APPROVED', 'REFUNDED', 'CHARGED_BACK', 'DISPUTED']);
 
@@ -61,9 +61,9 @@ export const isAdminUser = async (prisma, userId) => {
 
 // El intento nace al elegir el método, antes de crear la orden. Si ese primer
 // POST perdió contexto, la orden puede completar huecos sin cambiar el origen.
-export const missingAttemptContext = (attempt, req) => {
+export const missingAttemptContext = (attempt, req, resolved) => {
   try {
-    const context = getCommerceContext(req);
+    const context = resolved ?? getCommerceContext(req);
     const fields = {};
     for (const key of ['anonId', 'sessionId', 'journeyId', 'originAssetId', 'intentAssetId', 'reelId']) {
       if (attempt?.[key] == null && context[key] != null) fields[key] = context[key];
@@ -89,7 +89,7 @@ export const createPaymentAttempt = async (prisma, { req, userId, provider, plan
         utmSource: cut(tracking.utmSource, 120),
         utmMedium: cut(tracking.utmMedium, 120),
         utmCampaign: cut(tracking.utmCampaign, 160),
-        ...missingAttemptContext(null, req),
+        ...missingAttemptContext(null, req, await getConversionContext(prisma, req)),
         deviceType: detectDeviceType(userAgent),
         userAgent: cut(userAgent, 255),
       },

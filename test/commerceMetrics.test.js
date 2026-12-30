@@ -47,6 +47,16 @@ function setup() {
   return { rows, post, nextMinute() { now += 60000 } }
 }
 
+test('commerce: las aperturas requieren modelo y el acceso correcto se registra por separado', async () => {
+  const { rows, post } = setup()
+  const open = { ...view, eventName: 'download_opened', reason: 'premium' }
+  const login = { eventId: 'event_0002', eventName: 'login_completed', surface: 'login', reason: 'google' }
+  const result = await post([open, open, { ...open, eventId: 'event_0003', assetId: null }, login])
+  assert.equal(result.inserted, 2)
+  assert.deepEqual([...rows.values()].map(r => [r.eventName, r.assetId, r.reason]),
+    [['download_opened', 25, 'premium'], ['login_completed', null, 'google']])
+})
+
 test('commerce: deduplica entre lotes, conserva contexto por evento y excluye datos arbitrarios', async () => {
   const { rows, post } = setup()
   const first = { ...view, intentAssetId: null, email: 'private', userId: 200, reason: 'private' }

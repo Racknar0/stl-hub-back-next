@@ -2,11 +2,11 @@
 // se consultan en Payment, nunca a partir de un evento enviado por el cliente.
 const MODEL_EVENTS = new Set([
   'model_impression', 'model_view', 'model_active_time', 'gallery_interaction',
-  'related_model_click', 'search_result_click', 'model_click', 'download_click',
+  'related_model_click', 'search_result_click', 'model_click', 'download_click', 'download_opened',
   'login_required', 'premium_blocked', 'premium_offer_view', 'premium_offer_click', 'download_error',
 ])
 const FUNNEL_EVENTS = new Set([
-  'pricing_view', 'plan_selected', 'registration_started', 'registration_completed', 'checkout_started',
+  'pricing_view', 'plan_selected', 'registration_started', 'registration_completed', 'login_completed', 'checkout_started',
 ])
 const SURFACES = new Set([
   'home', 'search', 'related', 'catalog', 'modal', 'detail', 'freebies', 'free_models',

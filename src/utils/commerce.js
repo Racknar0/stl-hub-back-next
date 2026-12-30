@@ -22,7 +22,28 @@ export function getCommerceContext(req = {}) {
     sessionId: label(body.sessionId) || label(readCookie(req, 'mkt_session_id')),
     journeyId: label(body.journeyId),
     originAssetId: positiveId(body.originAssetId),
-    intentAssetId: positiveId(body.intentAssetId),
+    intentAssetId: Object.hasOwn(body, 'intentAssetSlug') ? null : positiveId(body.intentAssetId),
     reelId: positiveId(body.reelId) || positiveId(reel?.[1]),
   }
+}
+
+// En altas y pagos prevalece la ficha explícita del flujo. Una compra genérica
+// envía slug nulo para descartar cualquier bloqueo anterior de la pestaña.
+export async function getConversionContext(prisma, req = {}) {
+  const context = getCommerceContext(req)
+  const slug = req.body?.intentAssetSlug
+  if (!context.journeyId || !context.sessionId || typeof slug !== 'string' ||
+      !/^[\p{L}\p{N}_-]{1,191}$/u.test(slug)) return context
+  let timer
+  try {
+    const asset = await Promise.race([
+      prisma.asset.findUnique({ where: { slug }, select: { id: true, slug: true, status: true } }),
+      new Promise(resolve => { timer = setTimeout(resolve, 350) }),
+    ])
+    if (asset?.slug === slug && asset.status === 'PUBLISHED' && asset.id < 2147483647) {
+      context.intentAssetId = positiveId(asset.id)
+    }
+  } catch { /* La atribución es opcional y nunca debe impedir un alta o un pago. */ }
+  finally { clearTimeout(timer) }
+  return context
 }

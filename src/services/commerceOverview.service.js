@@ -1,8 +1,10 @@
 import { toCopAmountFromPayment } from '../utils/paymentCurrency.js'
+import { receiptAttempts, uniqueReceipts } from '../utils/commerceReceipts.js'
 
 const DAY = 86400000
 const BOGOTA = 5 * 3600000
 const QA_ASSET = 2147483647
+const fromTest = row => [row.assetId, row.originAssetId, row.intentAssetId].includes(QA_ASSET)
 const round = value => Math.round((value + Number.EPSILON) * 100) / 100
 const percent = (value, base) => base ? round(100 * value / base) : null
 const localDay = date => new Date(+date - BOGOTA).toISOString().slice(0, 10)
@@ -19,22 +21,24 @@ const referenceRate = () => toCopAmountFromPayment({ amount: 1, currency: 'USD' 
 async function receipts(db, windows, rate) {
   const rows = await db.payment.findMany({
     where: { status: 'COMPLETED', OR: windows.map(([gte, lt]) => ({ createdAt: { gte, lt } })) },
-    select: { id: true, userId: true, createdAt: true, currency: true, amount: true, rawResponse: true },
+    select: {
+      id: true, userId: true, createdAt: true, currency: true, amount: true, rawResponse: true,
+      provider: true, externalOrderId: true,
+    },
   })
-  return rows.map(row => {
+  return uniqueReceipts(rows).map(row => {
     const grossCop = toCopAmountFromPayment(row)
     const grossUsd = row.currency.toUpperCase() === 'USD' ? Number(row.amount) : grossCop / rate
-    return { id: row.id, userId: row.userId, createdAt: row.createdAt, grossCop, grossUsd }
+    const { id, userId, createdAt, paymentIds, ambiguousUser } = row
+    return { id, userId, createdAt, paymentIds, ambiguousUser, grossCop, grossUsd }
   })
 }
 
 // Un reintento con el mismo dato no duplica la venta. Dos atribuciones
 // incompatibles para el mismo pago impiden adjudicarlo a un único recorrido.
-function attributed(payments, links, field) {
-  const owners = new Map(payments.map(p => [p.id, p.userId]))
+function attributed(links, field) {
   const result = new Map()
   for (const link of links) {
-    if (link.status !== 'APPROVED' || owners.get(link.paymentId) !== link.userId) continue
     const value = link[field]
     if (!value || value === QA_ASSET) continue
     if (result.has(link.paymentId) && result.get(link.paymentId) !== value) result.set(link.paymentId, null)
@@ -44,7 +48,7 @@ function attributed(payments, links, field) {
   return result
 }
 
-async function coverage(db, { start, end }, payments) {
+async function tracking(db, { start, end }, payments) {
   // Contar en MySQL para evitar cargar en memoria todas las impresiones de las tarjetas.
   const [rows, links] = await Promise.all([
     db.$queryRaw`
@@ -52,18 +56,33 @@ async function coverage(db, { start, end }, payments) {
              COUNT(*) AS events, COUNT(DISTINCT journeyId) AS journeys
       FROM commerceevent
       WHERE occurredAt >= ${start} AND occurredAt < ${end}
-        AND (assetId IS NULL OR assetId <> ${QA_ASSET})`,
+        AND (assetId IS NULL OR assetId <> ${QA_ASSET})
+        AND (originAssetId IS NULL OR originAssetId <> ${QA_ASSET})
+        AND (intentAssetId IS NULL OR intentAssetId <> ${QA_ASSET})`,
     payments.length ? db.paymentAttempt.findMany({
-      where: { paymentId: { in: payments.map(p => p.id) } },
-      select: { paymentId: true, userId: true, journeyId: true, intentAssetId: true, status: true },
+      where: { paymentId: { in: payments.flatMap(p => p.paymentIds || [p.id]) }, status: 'APPROVED' },
+      select: {
+        paymentId: true, userId: true, journeyId: true, intentAssetId: true,
+        originAssetId: true, status: true, createdAt: true,
+      },
     }) : [],
   ])
   const row = rows[0]
+  const sales = new Map(payments.map(p => [p.id, p]))
+  const matched = receiptAttempts(payments, links).filter(link => {
+    const sale = sales.get(link.paymentId)
+    return !fromTest(link) && link.status === 'APPROVED' && sale.userId === link.userId &&
+      !(link.createdAt > sale.createdAt)
+  })
+  const paidJourneys = attributed(matched, 'journeyId')
   return {
-    firstEvent: row.firstEvent, lastEvent: row.lastEvent,
-    events: Number(row.events), journeys: Number(row.journeys),
-    linkedSales: attributed(payments, links, 'journeyId').size,
-    intentSales: attributed(payments, links, 'intentAssetId').size,
+    matched, paidJourneys,
+    coverage: {
+      firstEvent: row.firstEvent, lastEvent: row.lastEvent,
+      events: Number(row.events), journeys: Number(row.journeys),
+      linkedSales: paidJourneys.size,
+      intentSales: attributed(matched, 'intentAssetId').size,
+    },
   }
 }
 
@@ -123,7 +142,7 @@ async function overview(db, range) {
   const previous = payments.filter(p => during(p.createdAt, prevStart, start))
   const ids = [...new Set([...current, ...previous].map(s => s.userId))]
   const [tracked, first] = await Promise.all([
-    coverage(db, range, current),
+    tracking(db, range, current),
     ids.length ? db.payment.groupBy({
       by: ['userId'], where: { userId: { in: ids }, status: 'COMPLETED' }, _min: { createdAt: true },
     }) : [],
@@ -133,18 +152,46 @@ async function overview(db, range) {
     current: summarize(current, users, firstPurchases, start, end),
     previous: summarize(previous, users, firstPurchases, prevStart, start),
     goal: { month, usd: sum(payments.filter(p => during(p.createdAt, goalStart, now)), 'grossUsd'), target: 100, rate },
-    series: timeSeries(current, users, range), coverage: tracked,
+    series: timeSeries(current, users, range), coverage: tracked.coverage,
   }
 }
 
 const SIGNALS = {
   login_required: 'loginRequired', premium_blocked: 'premiumBlocked', premium_offer_view: 'offerViews',
   premium_offer_click: 'offerClicks', registration_started: 'registrationStarts',
-  registration_completed: 'registrations', download_error: 'errors',
+  registration_completed: 'registrations', login_completed: 'logins',
+  download_opened: 'opened', download_error: 'errors',
 }
 const STEPS = ['model_view', 'download_click', 'premium_blocked', 'premium_offer_click', 'pricing_view', 'plan_selected']
 const DIRECT = STEPS.slice(4)
-const FUNNEL_EVENTS = [...new Set([...STEPS, ...Object.keys(SIGNALS)])]
+const FLEXIBLE = ['model_view', 'plan_selected']
+const FUNNEL_EVENTS = [...new Set([...STEPS, ...Object.keys(SIGNALS), 'checkout_started'])]
+const ROUTES = ['chat', 'registration', 'login', 'model', 'direct', 'unknown']
+
+function journeyState(journeys, id) {
+  if (!journeys.has(id)) {
+    journeys.set(id, { models: new Map(), path: 0, direct: 0, flexible: 0, signals: new Set(), routeAt: {} })
+  }
+  return journeys.get(id)
+}
+
+// Una ruta por recorrido. El corte evita asignar una compra a una acción posterior.
+function routeCounts(journeys, sales) {
+  const rows = Object.fromEntries(ROUTES.map(key => [key, { key, journeys: 0, checkouts: 0, sales: 0 }]))
+  rows.unknown.sales = sales
+  for (const state of journeys.values()) {
+    const until = state.firstAttempt || state.lastChoice
+    if (!until) continue
+    const route = ROUTES.find(key => state.routeAt[key] <= until) || 'unknown'
+    rows[route].journeys++
+    if (state.firstAttempt) rows[route].checkouts++
+    if (route !== 'unknown' && state.purchases) {
+      rows[route].sales += state.purchases
+      rows.unknown.sales -= state.purchases
+    }
+  }
+  return ROUTES.map(key => rows[key])
+}
 
 async function readJourneys(db, { start, end }) {
   const journeys = new Map()
@@ -161,14 +208,34 @@ async function readJourneys(db, { start, end }) {
           { occurredAt: last.occurredAt, id: { gt: last.id } },
         ] }] }),
       },
-      select: { id: true, assetId: true, journeyId: true, eventName: true, occurredAt: true },
+      select: {
+        id: true, assetId: true, journeyId: true, eventName: true, occurredAt: true,
+        surface: true, originAssetId: true, intentAssetId: true,
+      },
       orderBy: [{ occurredAt: 'asc' }, { id: 'asc' }], take: 5000,
     })
     for (const e of rows) {
       const { eventName: name, journeyId, assetId } = e
-      if (!journeys.has(journeyId)) journeys.set(journeyId, { models: new Map(), path: 0, direct: 0, signals: new Set() })
-      const state = journeys.get(journeyId)
+      if (fromTest(e)) continue
+      const state = journeyState(journeys, journeyId)
       if (SIGNALS[name]) state.signals.add(SIGNALS[name])
+      if (name === 'registration_completed') state.routeAt.registration ??= e.occurredAt
+      if (name === 'login_completed') state.routeAt.login ??= e.occurredAt
+      if (name === 'model_view' && assetId) {
+        state.routeAt.model ??= e.occurredAt
+        if (!state.flexible) state.flexible = 1
+      }
+      if (name === 'plan_selected' || name === 'checkout_started') {
+        if (e.surface === 'chat') state.routeAt.chat ??= e.occurredAt
+      }
+      if (name === 'pricing_view' || name === 'plan_selected') state.routeAt.direct ??= e.occurredAt
+      if (name === 'plan_selected') {
+        state.lastChoice = e.occurredAt
+        if (state.flexible === 1) {
+          state.flexible++
+          state.flexibleAt = e.occurredAt
+        }
+      }
       // La vista, descarga, bloqueo y oferta deben corresponder a la misma ficha.
       if (state.path < 4 && assetId) {
         const index = state.models.get(assetId) || 0
@@ -203,38 +270,68 @@ function stages(journeys, field, steps) {
 async function funnel(db, range) {
   const { start, end } = range
   const where = { createdAt: { gte: start, lt: end } }
-  const [payments, attempts, journeys] = await Promise.all([
-    db.payment.findMany({ where: { ...where, status: 'COMPLETED' }, select: { id: true, userId: true, createdAt: true } }),
+  const [rows, attempts, journeys, signups] = await Promise.all([
+    db.payment.findMany({
+      where: { ...where, status: 'COMPLETED' },
+      select: { id: true, userId: true, createdAt: true, provider: true, externalOrderId: true },
+    }),
     db.paymentAttempt.findMany({
-      where, select: { createdAt: true, journeyId: true, paymentId: true, userId: true, status: true },
+      where, select: { createdAt: true, journeyId: true, status: true, originAssetId: true, intentAssetId: true },
     }),
     readJourneys(db, range),
+    db.user.findMany({
+      where: { ...where, journeyId: { not: null }, roleId: { not: 2 } },
+      select: { journeyId: true, createdAt: true, originAssetId: true, intentAssetId: true },
+    }),
   ])
-  const sales = new Map(payments.map(p => [p.id, p]))
-  const paidJourneys = attributed(payments, attempts, 'journeyId')
+  const payments = uniqueReceipts(rows)
+  const { matched, paidJourneys, coverage } = await tracking(db, range, payments)
   const totals = { total: attempts.length, approved: 0, cancelled: 0, failed: 0, pending: 0 }
   for (const attempt of attempts) {
     if (attempt.status === 'APPROVED') totals.approved++
     else if (attempt.status === 'CANCELLED') totals.cancelled++
     else if (['REJECTED', 'ERROR', 'FAILED', 'REFUNDED', 'CHARGED_BACK', 'DISPUTED'].includes(attempt.status)) totals.failed++
     else totals.pending++
+    if (!attempt.journeyId || fromTest(attempt)) continue
+    const state = journeyState(journeys, attempt.journeyId)
+    if (!state.firstAttempt || state.firstAttempt > attempt.createdAt) state.firstAttempt = attempt.createdAt
+    if (!state.lastAttempt || state.lastAttempt < attempt.createdAt) state.lastAttempt = attempt.createdAt
+  }
+  // Una cuenta creada en el mismo recorrido conserva la ruta aunque se pierda
+  // la señal del navegador al salir hacia el correo o al volver del registro.
+  for (const user of signups) {
+    const state = journeys.get(user.journeyId)
+    if (state && !fromTest(user) && !(state.routeAt.registration <= user.createdAt)) {
+      state.routeAt.registration = user.createdAt
+    }
+  }
+  // Todos los intentos vinculados sirven para detectar conflictos, incluso los
+  // de otra fecha. Solo los nacidos en la ventana avanzan el embudo.
+  const counted = new Set()
+  for (const attempt of matched) {
     const state = journeys.get(attempt.journeyId)
-    if (!state) continue
-    const sale = sales.get(attempt.paymentId)
-    const paid = sale && sale.userId === attempt.userId && sale.createdAt >= attempt.createdAt
-      && attempt.status === 'APPROVED' && paidJourneys.get(sale.id) === attempt.journeyId
-    // Nunca aceptar una compra indicada por el navegador.
-    for (const [key, steps] of [['path', STEPS], ['direct', DIRECT]]) {
-      if (state[key + 'At'] && state[key + 'At'] <= attempt.createdAt) {
-        state[key] = Math.max(state[key], steps.length + (paid ? 2 : 1))
-      }
+    if (!state?.firstAttempt || paidJourneys.get(attempt.paymentId) !== attempt.journeyId ||
+        !during(attempt.createdAt, start, end)) continue
+    if (!state.paidAttempt || state.paidAttempt < attempt.createdAt) state.paidAttempt = attempt.createdAt
+    if (!counted.has(attempt.paymentId)) {
+      counted.add(attempt.paymentId)
+      state.purchases = (state.purchases || 0) + 1
     }
   }
   const signals = Object.fromEntries(Object.values(SIGNALS).map(name => [name, 0]))
-  for (const journey of journeys.values()) for (const key of journey.signals) signals[key]++
+  for (const state of journeys.values()) {
+    for (const key of state.signals) signals[key]++
+    for (const [key, steps] of [['path', STEPS], ['direct', DIRECT], ['flexible', FLEXIBLE]]) {
+      const selectedAt = state[key + 'At']
+      if (selectedAt && selectedAt <= state.lastAttempt) {
+        state[key] = steps.length + (selectedAt <= state.paidAttempt ? 2 : 1)
+      }
+    }
+  }
   return {
     stages: stages(journeys, 'path', STEPS), directStages: stages(journeys, 'direct', DIRECT),
-    signals, attempts: totals, sales: payments.length, coverage: await coverage(db, range, payments),
+    flexibleStages: stages(journeys, 'flexible', FLEXIBLE), routes: routeCounts(journeys, payments.length),
+    signals, attempts: totals, sales: payments.length, coverage,
   }
 }
 

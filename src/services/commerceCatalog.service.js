@@ -1,4 +1,5 @@
 import { toCopAmountFromPayment } from '../utils/paymentCurrency.js'
+import { receiptAttempts, uniqueReceipts } from '../utils/commerceReceipts.js'
 
 const DAY = 86400000
 const QA_ASSET = 2147483647
@@ -9,26 +10,32 @@ const MAX_DOWNLOADS = 25000
 const interval = (gte, lt) => ({ gte, lt })
 const localDay = date => new Date(date.getTime() - 5 * 3600000)
 const validAsset = id => Number.isInteger(id) && id > 0 && id < QA_ASSET
+const round = value => Math.round((value + Number.EPSILON) * 100) / 100
 
 // Un pago solo puede quedar en una de tres categorías. Los indicios no suman ingresos atribuidos.
 export function classifySales(payments, attempts, downloads) {
+  const receipts = uniqueReceipts(payments)
+  const rate = toCopAmountFromPayment({ amount: 1, currency: 'USD' })
   const linked = new Map()
   const byUser = new Map()
-  const sales = new Map()
-  for (const a of attempts) {
+  const sales = []
+  for (const a of receiptAttempts(receipts, attempts)) {
     if (!linked.has(a.paymentId)) linked.set(a.paymentId, [])
     linked.get(a.paymentId).push(a)
   }
-  for (const p of payments) {
-    if (sales.has(p.id)) continue
-    const approved = (linked.get(p.id) || []).filter(a => a.userId === p.userId && a.status === 'APPROVED')
+  for (const p of receipts) {
+    const approved = (linked.get(p.id) || []).filter(a => a.userId != null && a.userId === p.userId &&
+      a.status === 'APPROVED' && !(a.createdAt > p.createdAt) && a.originAssetId !== QA_ASSET && a.intentAssetId !== QA_ASSET)
     const intents = new Set(approved.map(a => a.intentAssetId).filter(validAsset))
     const intent = intents.size === 1 ? [...intents][0] : null
+    const cop = toCopAmountFromPayment(p)
     const sale = {
       assetId: intent, userId: p.userId, at: +(approved[0]?.paidAt || p.createdAt),
-      type: intent ? 'direct' : 'unknown', cop: toCopAmountFromPayment(p),
+      type: intent ? 'direct' : 'unknown', cop,
+      usd: p.currency?.toUpperCase() === 'USD' ? Number(p.amount) : cop / rate,
     }
-    sales.set(p.id, sale)
+    sales.push(sale)
+    if (p.ambiguousUser) continue
     if (!byUser.has(p.userId)) byUser.set(p.userId, [])
     byUser.get(p.userId).push(sale)
   }
@@ -40,13 +47,13 @@ export function classifySales(payments, attempts, downloads) {
     latest.type = 'inferred'
     latest.assetId = d.assetId
   }
-  return [...sales.values()]
+  return sales
 }
 
 async function salesFor(prisma, range) {
   const payments = await prisma.payment.findMany({
     where: { status: 'COMPLETED', createdAt: interval(range.start, range.end) },
-    select: { id: true, createdAt: true, userId: true, amount: true, currency: true, rawResponse: true },
+    select: { id: true, provider: true, externalOrderId: true, createdAt: true, userId: true, amount: true, currency: true, rawResponse: true },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: MAX_PAYMENTS + 1,
   })
   if (!payments.length) return { sales: [], partial: false }
@@ -56,7 +63,7 @@ async function salesFor(prisma, range) {
   const [attempts, downloads] = await Promise.all([
     prisma.paymentAttempt.findMany({
       where: { paymentId: { in: selected.map(p => p.id) }, status: 'APPROVED' },
-      select: { paymentId: true, intentAssetId: true, status: true, paidAt: true, userId: true },
+      select: { paymentId: true, intentAssetId: true, originAssetId: true, createdAt: true, status: true, paidAt: true, userId: true },
       orderBy: { id: 'desc' },
     }),
     prisma.downloadHistory.findMany({
@@ -94,11 +101,11 @@ function cover(images) {
 
 const signals = {
   model_view: 'views', download_click: 'clicks', premium_blocked: 'blocked',
-  model_impression: 'impressions', premium_offer_click: 'offers',
+  model_impression: 'impressions', premium_offer_click: 'offers', download_opened: 'opened',
 }
 
 async function models(prisma, range) {
-  const [events, requests, attribution] = await Promise.all([
+  const [events, requests, attribution, registrations] = await Promise.all([
     prisma.commerceEvent.groupBy({
       by: ['assetId', 'eventName'],
       where: {
@@ -112,18 +119,28 @@ async function models(prisma, range) {
       _count: { id: true }, orderBy: { _count: { id: 'desc' } }, take: MAX_GROUPS + 1,
     }),
     salesFor(prisma, range),
+    // Una cuenta por alta, aunque el navegador repita eventos o vuelva a iniciar sesión.
+    prisma.user.groupBy({
+      by: ['intentAssetId'],
+      where: { createdAt: interval(range.start, range.end), roleId: { not: 2 } },
+      _count: { id: true }, orderBy: { _count: { id: 'desc' } }, take: MAX_GROUPS + 1,
+    }),
   ])
   const map = new Map()
   const get = id => {
     if (!map.has(id)) map.set(id, {
       id, impressions: 0, views: 0, clicks: 0, blocked: 0, offers: 0, requests: 0,
-      direct: 0, inferred: 0, cop: 0, buyers: new Set(),
+      registrations: 0, opened: 0, direct: 0, inferred: 0, cop: 0, usd: 0, buyers: new Set(),
     })
     return map.get(id)
   }
   for (const e of events) get(e.assetId)[signals[e.eventName]] = e._count.id
   for (const d of requests) if (validAsset(d.assetId)) get(d.assetId).requests = d._count.id
-  const totals = { direct: 0, inferred: 0, unknown: 0, cop: 0, blocked: 0 }
+  const totals = { direct: 0, inferred: 0, unknown: 0, cop: 0, usd: 0, unlinkedRegistrations: 0 }
+  for (const entry of registrations) {
+    if (validAsset(entry.intentAssetId)) get(entry.intentAssetId).registrations = entry._count.id
+    else if (entry.intentAssetId == null) totals.unlinkedRegistrations += entry._count.id
+  }
   for (const sale of attribution.sales) {
     totals[sale.type]++
     if (!sale.assetId) continue
@@ -133,11 +150,17 @@ async function models(prisma, range) {
       row.buyers.add(sale.userId)
       row.cop += sale.cop
       totals.cop += sale.cop
+      row.usd += sale.usd
+      totals.usd += sale.usd
     }
   }
   const rows = [...map.values()]
-  totals.blocked = rows.reduce((sum, row) => sum + row.blocked, 0)
-  rows.sort((a, b) => b.direct - a.direct || b.inferred - a.inferred || b.blocked - a.blocked ||
+  for (const key of ['blocked', 'registrations', 'views', 'clicks', 'requests', 'opened']) {
+    totals[key] = rows.reduce((sum, row) => sum + row[key], 0)
+  }
+  totals.usd = round(totals.usd)
+  rows.sort((a, b) => b.direct - a.direct || b.registrations - a.registrations ||
+    b.inferred - a.inferred || b.blocked - a.blocked ||
     b.clicks - a.clicks || b.requests - a.requests || b.views - a.views || b.impressions - a.impressions || a.id - b.id)
   const top = rows.slice(0, MAX_OUTPUT)
   const assets = top.length ? await prisma.asset.findMany({
@@ -146,10 +169,11 @@ async function models(prisma, range) {
   }) : []
   const info = new Map(assets.map(a => [a.id, a]))
   return {
-    totals, count: rows.length, partial: attribution.partial || events.length > MAX_GROUPS || requests.length > MAX_GROUPS,
+    totals, count: rows.length, partial: attribution.partial ||
+      [events, requests, registrations].some(group => group.length > MAX_GROUPS),
     rows: top.map(row => {
       const asset = info.get(row.id)
-      return { ...row, buyers: row.buyers.size, title: asset?.title, titleEn: asset?.titleEn,
+      return { ...row, usd: round(row.usd), buyers: row.buyers.size, title: asset?.title, titleEn: asset?.titleEn,
         slug: asset?.status === 'PUBLISHED' ? asset.slug : null, image: cover(asset?.images) }
     }),
   }

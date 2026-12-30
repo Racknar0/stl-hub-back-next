@@ -20,6 +20,20 @@ test('catálogo deduplica pagos y privilegia el interés del intento aprobado', 
   assert.equal(sale.cop, 26500)
 })
 
+test('catálogo no atribuye una venta a fichas incompatibles, intentos anónimos ni cuentas en conflicto', () => {
+  const order = { ...p, provider: 'PAYPAL', externalOrderId: 'duplicada' }
+  const duplicate = { ...order, id: 2 }
+  const second = { ...attempt, paymentId: 2, intentAssetId: 31 }
+  const conflict = classifySales([order, duplicate], [attempt, second], [])
+  assert.deepEqual(conflict.map(s => [s.type, s.assetId]), [['unknown', null]])
+  const otherOwner = { ...duplicate, userId: 99 }
+  const shared = classifySales([order, otherOwner], [attempt, { ...second, userId: 99 }], [link])
+  assert.deepEqual(shared.map(s => [s.type, s.assetId]), [['unknown', null]])
+  const invalid = [{ ...attempt, userId: null }, { ...attempt, intentAssetId: 2147483647 },
+    { ...attempt, createdAt: new Date(+p.createdAt + 1) }, { ...attempt, originAssetId: 2147483647 }]
+  assert.equal(classifySales([p], invalid, [])[0].type, 'unknown')
+})
+
 test('catálogo limita el indicio a la primera solicitud dentro de las 24 h tras el pago', () => {
   const invalid = [{ ...attempt, userId: 99 }, { ...attempt, status: 'CANCELLED' }]
   const before = { ...link, downloadedAt: new Date(+p.createdAt - 1), assetId: 1 }
@@ -33,13 +47,25 @@ test('catálogo limita el indicio a la primera solicitud dentro de las 24 h tras
 })
 
 test('catálogo separa las estimaciones y limita la salida a datos comerciales', async () => {
+  const order = { ...p, provider: 'PAYPAL', externalOrderId: 'orden-1' }
+  const duplicate = { ...order, id: 2, createdAt: new Date(+p.createdAt + 1000) }
   const prisma = {
     commerceEvent: { groupBy: async ({ where }) => {
       assert.equal(where.assetId.lt, 2147483647)
       return [{ assetId: 22, eventName: 'premium_blocked', _count: { id: 4 } }]
     } },
-    payment: { findMany: async () => [p, { ...p, userId: 18, id: 5 }] },
-    paymentAttempt: { findMany: async () => [attempt] },
+    user: { groupBy: async () => [] },
+    payment: { findMany: async ({ where, select }) => {
+      assert.equal(where.status, 'COMPLETED')
+      assert.equal(select.externalOrderId, true)
+      assert.equal(select.provider, true)
+      return [duplicate, order, { ...order, provider: 'MERCADOPAGO', userId: 18, id: 5 }]
+    } },
+    paymentAttempt: { findMany: async ({ where }) => {
+      assert.equal(where.status, 'APPROVED')
+      assert.deepEqual(new Set(where.paymentId.in), new Set([1, 2, 5]))
+      return [{ ...attempt, paymentId: duplicate.id }]
+    } },
     downloadHistory: {
       groupBy: async () => [{ assetId: 52, _count: { id: 7 } }],
       findMany: async () => [{ ...link, userId: 18 }],
@@ -47,12 +73,63 @@ test('catálogo separa las estimaciones y limita la salida a datos comerciales',
     asset: { findMany: async () => [{ id: 22, status: 'PUBLISHED', slug: 'phone', images: '["x.jpg"]' }] },
   }
   const result = await getCatalog(prisma, range, 'models')
-  assert.deepEqual(result.totals, { direct: 1, inferred: 1, unknown: 0, cop: 26500, blocked: 4 })
+  assert.deepEqual(result.totals, {
+    direct: 1, inferred: 1, unknown: 0, cop: 26500, usd: 7, blocked: 4, registrations: 0,
+    unlinkedRegistrations: 0, views: 0, clicks: 0, requests: 7, opened: 0,
+  })
   assert.equal(result.rows[0].image, 'x.jpg')
   assert.equal(result.rows[0].buyers, 1)
   assert.equal(result.rows[1].requests, 7)
   assert.equal(result.rows[1].cop, 0)
-  assert.doesNotMatch(JSON.stringify(result), /userId|rawResponse/)
+  assert.equal(result.rows[1].usd, 0)
+  assert.doesNotMatch(JSON.stringify(result), /userId|rawResponse|externalOrderId|paymentIds/)
+})
+
+test('modelos cuenta altas de cuentas y separa vistas, intentos, solicitudes y aperturas sin exigir ventas', async () => {
+  const period = { gte: range.start, lt: range.end }
+  const events = [
+    [22, 'model_impression', 80], [22, 'model_view', 12], [22, 'download_click', 9],
+    [22, 'premium_blocked', 3], [22, 'premium_offer_click', 2], [22, 'download_opened', 4],
+    [52, 'model_view', 2], [52, 'download_click', 1],
+  ]
+  const prisma = {
+    payment: { findMany: async () => [] },
+    user: { groupBy: async ({ by, where }) => {
+      assert.deepEqual(by, ['intentAssetId'])
+      assert.deepEqual(where.createdAt, period)
+      assert.deepEqual(where.roleId, { not: 2 })
+      return [
+        { intentAssetId: null, _count: { id: 6 } },
+        { intentAssetId: 71, _count: { id: 3 } },
+        { intentAssetId: 22, _count: { id: 2 } },
+        { intentAssetId: 2147483647, _count: { id: 1 } },
+      ]
+    } },
+    commerceEvent: { groupBy: async ({ where }) => {
+      assert.deepEqual(where.occurredAt, period)
+      assert.ok(!where.eventName.in.includes('registration_completed'))
+      return events.filter(([, name]) => where.eventName.in.includes(name))
+        .map(([assetId, eventName, id]) => ({ assetId, eventName, _count: { id } }))
+    } },
+    downloadHistory: { groupBy: async ({ where }) => {
+      assert.deepEqual(where.downloadedAt, period)
+      return [{ assetId: 22, _count: { id: 5 } }, { assetId: 2147483647, _count: { id: 99 } }]
+    } },
+    asset: { findMany: async () => [] },
+  }
+  const result = await getCatalog(prisma, range, 'models')
+  assert.equal(result.count, 3)
+  assert.deepEqual(result.totals, {
+    direct: 0, inferred: 0, unknown: 0, cop: 0, usd: 0, blocked: 3, registrations: 5,
+    unlinkedRegistrations: 6, views: 14, clicks: 10, requests: 5, opened: 4,
+  })
+  assert.deepEqual(result.rows.map(row => [
+    row.id, row.registrations, row.impressions, row.views, row.clicks, row.offers, row.requests, row.opened,
+  ]), [
+    [71, 3, 0, 0, 0, 0, 0, 0],
+    [22, 2, 80, 12, 9, 2, 5, 4],
+    [52, 0, 0, 2, 1, 0, 0, 0],
+  ])
 })
 
 test('demanda suma el archivo y las consultas recientes manteniendo la tendencia y ocultando términos sensibles', () => {
@@ -115,6 +192,7 @@ test('modelos conserva el indicio al cruzar medianoche, salvo que haya otra comp
       },
     },
     paymentAttempt: { findMany: async () => [] },
+    user: { groupBy: async () => [] },
     commerceEvent: { groupBy: async ({ where }) => {
       assert.deepEqual(where.occurredAt, period)
       return []
@@ -132,7 +210,10 @@ test('modelos conserva el indicio al cruzar medianoche, salvo que haya otra comp
     asset: { findMany: async () => [] },
   }
   const data = await getCatalog(prisma, { start, end, now }, 'models')
-  assert.deepEqual(data.totals, { direct: 0, inferred: 1, unknown: 1, cop: 0, blocked: 0 })
+  assert.deepEqual(data.totals, {
+    direct: 0, inferred: 1, unknown: 1, cop: 0, usd: 0, blocked: 0, registrations: 0,
+    unlinkedRegistrations: 0, views: 0, clicks: 0, requests: 0, opened: 0,
+  })
   assert.equal(data.rows[0].requests, 0)
 })
 

@@ -4,7 +4,7 @@ import { comparePassword, hashPassword } from '../utils/bcryptUtils.js';
 import { generateRandomToken } from '../utils/cryptoUtils.js';
 import { generateJWT } from '../utils/jwtUtils.js';
 import { pickTrackingForDb, resolveMarketingCampaignId, resolveTrackingForRequest } from '../utils/attribution.js';
-import { getCommerceContext } from '../utils/commerce.js';
+import { getConversionContext } from '../utils/commerce.js';
 import { sendTikTokEvent } from '../utils/tiktokCapi.js';
 import { sendMetaEvent } from '../utils/metaCapi.js';
 import { getClientIp, getCountryFromIp } from '../utils/geoip.js';
@@ -261,7 +261,7 @@ export const googleLogin = async (req, res) => {
                     roleId: 1, 
                     marketingCampaignId,
                     ...trackingDb,
-                    ...getCommerceContext(req),
+                    ...await getConversionContext(prisma, req),
                     utmFirstAt: trackingNow,
                     utmLastAt: trackingNow,
                     registerIp: clientIpReg,
@@ -775,7 +775,7 @@ export const register = async (req, res) => {
                 roleId: 1, // rol por defecto: user
                 marketingCampaignId,
                 ...trackingDb,
-                ...getCommerceContext(req),
+                ...await getConversionContext(prisma, req),
                 utmFirstAt: trackingNow,
                 utmLastAt: trackingNow,
                 registerIp: clientIp,
