@@ -34,6 +34,9 @@ test('una sesión caducada o una respuesta incierta no significa carpeta vacía'
   await assert.rejects(listMegaFiles(async () => ({ out: 'Not logged in.' }), '/base'));
   assert.deepEqual(await listMegaFiles(async () => ({ out: 'a.zip\r\n' }), '/base'), ['a.zip']);
   assert.deepEqual(await listMegaFiles(async () => ({ out: '' }), '/base'), []);
+  const listing = out => listMegaFiles(async () => ({ out }), '/STLHUB/modelo');
+  assert.deepEqual(await listing('/STLHUB/modelo:\n'), []);
+  assert.deepEqual(await listing('/STLHUB/modelo:\nmodelo.zip\n'), ['modelo.zip']);
   assert.equal(selectArchive(['archivo.7z', 'foto.jpg'], 'archivo.7z'), 'archivo.7z');
   assert.throws(() => selectArchive(['a.zip','b.zip'], 'c.zip'));
   assert.throws(() => selectArchive(['../a.zip'], 'a.zip'));

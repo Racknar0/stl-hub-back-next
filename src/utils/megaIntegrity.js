@@ -27,7 +27,11 @@ export async function listMegaFiles(runCmd, folder) {
     if (err?.trim() || typeof out !== 'string' || /not logged in|access denied|cmd err/i.test(out)) {
       throw new Error('MEGA_LS_UNCERTAIN');
     }
-    return out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    // MEGAcmd imprime la ruta como cabecera incluso en directorios vacíos.
+    const lines = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const header = folder.replace(/\/+$/, '') || '/';
+    if (lines[0] === header + ':' || lines[0] === folder + ':') lines.shift();
+    return lines;
   } catch (e) {
     if (/not logged in|access denied|timeout|session|network|quota/i.test(e.message)) throw e;
     if (/(?:remote )?(?:folder|path|directory) (?:not found|does not exist)|couldn.t find (?:the )?(?:remote )?(?:folder|path)|no such file or directory/i.test(e.message)) return [];
