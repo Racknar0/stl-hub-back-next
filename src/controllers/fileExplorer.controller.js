@@ -2,9 +2,13 @@ import fs from 'fs';
 import path from 'path';
 import { exec } from 'child_process';
 import util from 'util';
+import { PrismaClient } from '@prisma/client';
+import { afterMove, trackFiles } from '../services/telegramFileHistory.service.js';
 
 const execAsync = util.promisify(exec);
 const UPLOADS_DIR = path.resolve('uploads');
+const telegramInbox = path.join(UPLOADS_DIR, 'telegram_downloads');
+const prisma = new PrismaClient();
 
 const getFolderSize = async (dirPath) => {
     if (process.platform === 'win32') return 0; // Skip on Windows dev
@@ -169,6 +173,7 @@ export const moveFiles = async (req, res) => {
         const destAbsolute = resolveSafePath(destination);
         if (!fs.existsSync(destAbsolute)) throw new Error('Carpeta de destino no existe');
 
+        const leaving = [], returning = [];
         for (const fileId of files) {
             const sourceAbsolute = resolveSafePath(fileId);
             const fileName = path.basename(sourceAbsolute);
@@ -176,8 +181,12 @@ export const moveFiles = async (req, res) => {
 
             if (fs.existsSync(sourceAbsolute)) {
                 fs.renameSync(sourceAbsolute, targetAbsolute);
+                if (path.dirname(sourceAbsolute) === telegramInbox && destAbsolute !== telegramInbox) leaving.push(fileName);
+                if (destAbsolute === telegramInbox && path.dirname(sourceAbsolute) !== telegramInbox) returning.push(fileName);
             }
         }
+        if (leaving.length) await afterMove(trackFiles(prisma, leaving, ['DOWNLOADED'], 'HELD'));
+        if (returning.length) await afterMove(trackFiles(prisma, returning, ['HELD', 'TRASH'], 'DOWNLOADED'));
 
         res.json({ success: true, message: 'Archivos movidos' });
     } catch (error) {

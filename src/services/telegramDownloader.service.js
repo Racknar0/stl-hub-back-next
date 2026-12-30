@@ -8,6 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import { PrismaClient } from '@prisma/client';
 import { bytesFromDone, clearPartState, loadPartState, savePartState } from '../utils/telegramPartState.js';
+import { adoptExisting, hashFile, knownFiles, markSkipped, mediaIdentity, registerDownload } from './telegramFileHistory.service.js';
 
 const prisma = new PrismaClient();
 
@@ -553,11 +554,12 @@ class TelegramDownloaderService {
 
             if (!chunk || chunk.length === 0) break;
 
+            const history = await knownFiles(prisma, channelName, chunk);
             for (const msg of chunk) {
                 messagesScanned++;
                 currentOffsetId = msg.id;
 
-                if (!msg.media) continue;
+                if (!msg.media || history.has(msg.id)) continue;
                 fileCount++;
                 if (msg.media.document) {
                     totalBytes += Number(msg.media.document.size || 0);
@@ -619,11 +621,12 @@ class TelegramDownloaderService {
 
             if (!chunk || chunk.length === 0) break;
 
+            const history = await knownFiles(prisma, channelName, chunk);
             for (const msg of chunk) {
                 messagesScanned++;
                 currentOffsetId = msg.id;
 
-                if (!msg.media) continue;
+                if (!msg.media || history.has(msg.id)) continue;
                 
                 let size = 0;
                 if (msg.media.document) size = Number(msg.media.document.size || 0);
@@ -722,7 +725,7 @@ class TelegramDownloaderService {
         return Array.isArray(res) && res.length ? res[0] : null;
     }
 
-    async parallelDownloadToFile(client, fileLocation, { dcId, fileSizeBytes, outputFile, workers, partSizeKb, progressCallback, msgId, resumeDone }) {
+    async parallelDownloadToFile(client, fileLocation, { dcId, fileSizeBytes, outputFile, workers, partSizeKb, progressCallback, msgId, resumeDone, sourceKey }) {
         const partSize = Math.floor(partSizeKb * 1024);
         if (partSize % 4096 !== 0) throw new Error('partSizeKb debe ser divisible por 4KB');
         
@@ -736,7 +739,7 @@ class TelegramDownloaderService {
         const saveState = () => {
             try {
                 fs.fsyncSync(fd); // los datos van a disco antes de anotar que están hechos
-                savePartState(outputFile, { msgId, fileSizeBytes, partSize, workers, done });
+                savePartState(outputFile, { msgId, sourceKey, fileSizeBytes, partSize, workers, done });
             } catch (e) {
                 console.error('[Telegram Downloader] No se pudo guardar el avance del archivo:', e.message);
             }
@@ -787,7 +790,10 @@ class TelegramDownloaderService {
                     for await (const chunk of iter) {
                         if (this.shouldCancel) return;
                         const position = offset.toJSNumber();
-                        fs.writeSync(fd, chunk, 0, chunk.length, position);
+                        if (chunk.length !== Math.min(partSize, fileSizeBytes - position)
+                            || fs.writeSync(fd, chunk, 0, chunk.length, position) !== chunk.length) {
+                            throw new Error('Bloque de Telegram incompleto');
+                        }
                         offset = offset.add(strideBig);
                         downloaded += chunk.length;
                         done[workerIndex]++;
@@ -801,6 +807,9 @@ class TelegramDownloaderService {
             );
 
             await Promise.all(workerTasks);
+            if (!this.shouldCancel && done.reduce((sum, n) => sum + n, 0) !== totalChunks) {
+                throw new Error('Faltan bloques de Telegram');
+            }
             await report();
         } finally {
             // Si se interrumpe (apagado, cancelación o error) queda el avance guardado; si terminó, ya no hace falta.
@@ -945,13 +954,13 @@ class TelegramDownloaderService {
         await prisma.telegramDownloadJob.update({ where: { id: job.id }, data: { resumeCount: { increment: 1 } } });
         console.log(`[Telegram Downloader] Retomando descarga de ${job.channelName} (${job.startId}-${job.endId}), intento ${job.resumeCount + 1}`);
 
-        const params = { channelName: job.channelName, startId: job.startId, endId: job.endId, jobId: job.id };
+        const params = { channelName: job.channelName, startId: job.startId, endId: job.endId, jobId: job.id, force: job.force };
         // Si Telegram no está alcanzable justo al arrancar o se corta luego, runDownload la reintenta sola.
         return this.runDownload(params, onProgress);
     }
 
     // Devuelve: 'completed' | 'empty' | 'cancelled' | 'interrupted' | 'failed'
-    async startDownload({ channelName, startId, endId, jobId = null }, onProgress) {
+    async startDownload({ channelName, startId, endId, jobId = null, force = false }, onProgress) {
         if (this.isDownloading) throw new Error('Ya hay una descarga en progreso.');
 
         this.isDownloading = true;
@@ -976,7 +985,7 @@ class TelegramDownloaderService {
                     where: { status: 'RUNNING' },
                     data: { status: 'CANCELLED', finishedAt: new Date(), lastError: 'Reemplazada por una descarga nueva' }
                 });
-                const job = await prisma.telegramDownloadJob.create({ data: { channelName, startId, endId } });
+                const job = await prisma.telegramDownloadJob.create({ data: { channelName, startId, endId, force } });
                 this.currentJobId = job.id;
             }
 
@@ -1036,8 +1045,15 @@ class TelegramDownloaderService {
             let totalSizeBytes = 0;
             const downloadList = [];
 
+            const history = await knownFiles(prisma, channelName, messages);
+            const skipped = [];
             for (const msg of messages) {
-                if (msg.media) {
+                if (msg.media?.document || msg.media?.photo) {
+                    const prior = history.get(msg.id);
+                    if (prior && (!force || prior.jobId === this.currentJobId)) {
+                        skipped.push(prior);
+                        continue;
+                    }
                     let size = 0;
                     let originalName = '';
                     if (msg.media.document) {
@@ -1055,6 +1071,10 @@ class TelegramDownloaderService {
             }
 
             downloadList.sort((a, b) => (Number(a?.msg?.id) || 0) - (Number(b?.msg?.id) || 0));
+            if (skipped.length && !this.shouldCancel) {
+                await markSkipped(prisma, skipped, this.currentJobId);
+                this.emitProgress({ type: 'info', message: 'Historial de Telegram · ' + skipped.length + ' archivos ya descargados. Quedan ' + downloadList.length + '.' });
+            }
 
             const totalItems = downloadList.length;
             let completedBytes = 0;
@@ -1073,12 +1093,24 @@ class TelegramDownloaderService {
                 }
 
                 const item = downloadList[idx];
+                const identity = mediaIdentity(channelName, item.msg);
+                const sourceKey = identity.channelKey + '/' + identity.mediaKey;
                 const safeName = this.sanitizeFileName(item.originalName);
                 const channelTag = String(channelName || 'unknown')
                     .replace(/^[@-]+/, '')
                     .replace(/[^a-zA-Z0-9]/g, '')
                     .substring(0, 30) || 'ch';
-                const finalFileName = `${channelTag}_${item.msg.id}_${safeName}`;
+                const baseName = `${channelTag}_${item.msg.id}_${safeName}`;
+                const basePath = path.join(UPLOADS_DIR, baseName);
+                if (!force && identity.mediaKey && fs.existsSync(basePath) &&
+                    await adoptExisting(prisma, identity, item.msg, basePath, baseName, item.originalName)) {
+                    completedBytes += fs.statSync(basePath).size;
+                    this.emitProgress({ type: 'file_skip', fileName: baseName, reason: 'Ya existe en el Organizer' });
+                    continue;
+                }
+                // No pisar un adjunto anterior o una descarga aún pendiente de clasificar.
+                const finalFileName = force || fs.existsSync(basePath)
+                    ? `${channelTag}_${item.msg.id}_v${this.currentJobId}_${safeName}` : baseName;
                 const fullPath = path.join(UPLOADS_DIR, finalFileName);
                 const tempPath = `${fullPath}.part`;
 
@@ -1090,15 +1122,9 @@ class TelegramDownloaderService {
                     msgId: item.msg.id
                 });
 
-                if (fs.existsSync(fullPath)) {
-                    const existingSize = fs.statSync(fullPath).size;
-                    const expectedSize = item.msg?.media?.document?.size ? Number(item.msg.media.document.size) : 0;
-                    if (existingSize > 0 && (!expectedSize || existingSize === expectedSize)) {
-                        completedBytes += existingSize;
-                        this.emitProgress({ type: 'file_skip', fileName: finalFileName });
-                        continue;
-                    }
-                    try { fs.unlinkSync(fullPath); } catch {}
+                if (!identity.mediaKey || fs.existsSync(fullPath)) {
+                    this.emitProgress({ type: 'error', message: 'No se pudo identificar o reservar el archivo ' + finalFileName });
+                    continue;
                 }
 
                 let lastBytes = 0;
@@ -1144,6 +1170,7 @@ class TelegramDownloaderService {
                             // Si quedó un .part con avance válido (reinicio, corte...) se retoma a mitad de archivo.
                             const resumeDone = loadPartState(tempPath, {
                                 msgId: msgToDownload.id,
+                                sourceKey,
                                 fileSizeBytes: size,
                                 partSize: FAST_PART_SIZE_KB * 1024,
                                 workers: FAST_WORKERS,
@@ -1159,6 +1186,7 @@ class TelegramDownloaderService {
                                 partSizeKb: FAST_PART_SIZE_KB,
                                 progressCallback,
                                 msgId: msgToDownload.id,
+                                sourceKey,
                                 resumeDone,
                             });
                         }
@@ -1198,11 +1226,28 @@ class TelegramDownloaderService {
                         if (!fs.existsSync(tempPath)) {
                             this.emitProgress({ type: 'file_skip', fileName: finalFileName, reason: 'Media sin archivo descargable' });
                         } else {
-                            fs.renameSync(tempPath, fullPath);
-                            completedBytes += fs.statSync(fullPath).size;
-                            this.saveLastDownload(channelName, item.msg.id, finalFileName);
+                            const size = fs.statSync(tempPath).size;
+                            const expected = Number(item.msg.media.document?.size || 0);
+                            if (!size || (expected && size !== expected)) throw new Error('Archivo incompleto');
+                            const sha256 = await hashFile(tempPath, size, () => this.shouldCancel);
+                            if (this.shouldCancel) return;
+                            fs.linkSync(tempPath, fullPath);
+                            let row;
+                            try {
+                                row = await registerDownload(prisma, {
+                                    ...identity, instance: force ? this.currentJobId : 0,
+                                    originalName: item.originalName, fileName: finalFileName,
+                                    sizeBytes: BigInt(size), sha256, jobId: this.currentJobId, downloadedAt: new Date(),
+                                });
+                            } catch (error) {
+                                if (fs.statSync(fullPath, { throwIfNoEntry: false })?.ino === fs.statSync(tempPath).ino) fs.unlinkSync(fullPath);
+                                throw error;
+                            }
+                            fs.unlinkSync(tempPath);
+                            completedBytes += size;
+                            if (!force) await this.saveLastDownload(channelName, item.msg.id, finalFileName);
                             this.filesDoneThisRun++;
-                            this.emitProgress({ type: 'file_done', fileName: finalFileName });
+                            this.emitProgress({ type: 'file_done', fileName: finalFileName, duplicateOf: row.duplicateOf });
                         }
                     }
                 };
@@ -1215,6 +1260,7 @@ class TelegramDownloaderService {
                         try {
                             const fresh = await this.refetchMessageById(channelName, item.msg.id);
                             if (fresh?.media) {
+                                if (mediaIdentity(channelName, fresh).mediaKey !== identity.mediaKey) throw new Error('El adjunto cambió durante la descarga');
                                 item.msg = fresh; // el avance guardado sigue siendo válido: es el mismo archivo
                                 await downloadWithStallDetector(fresh);
                                 continue;

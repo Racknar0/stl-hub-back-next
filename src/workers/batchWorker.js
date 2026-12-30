@@ -37,6 +37,7 @@ import { inspectBatchQrImage, blurBatchQrImage } from '../services/batchQrDetect
 import { inspectBatchPhotoImage } from '../services/batchPhotoOcr.service.js'
 import { coverFirst, riskFor } from '../services/batchPhotoPolicy.js'
 import { telegramFolderFromPhotos } from '../services/batchSourceFolder.js'
+import { batchTransition } from '../services/telegramFileHistory.service.js'
 import { batchQrReviewRequired, getValidatedBatchQrReview, queueBatchQrReview } from '../services/batchQrReview.service.js'
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js'
 import { runCmd, attachAutoAcceptTerms, safeMkdir } from '../utils/megaCmd.js'
@@ -1210,7 +1211,7 @@ async function uploadToAccountWithRetry({ archivePath, slug, account, role, onPr
 
 // ──────────────────── CREAR ASSET EN BD (idéntico al uploader) ────────────────────
 
-async function createAssetRecord({ slug, title, titleEn, description, descriptionEn, archiveName, images, account, megaLink, sizeBytes, tags, categories }) {
+async function createAssetRecord({ itemId, slug, title, titleEn, description, descriptionEn, archiveName, images, account, megaLink, sizeBytes, tags, categories }) {
   const fullTitle = await ensureUniqueAssetTitle(title)
   const fullTitleEn = ensurePrefixedTitle(titleEn || title)
   const archiveSizeB = BigInt(sizeBytes || 0)
@@ -1248,7 +1249,11 @@ async function createAssetRecord({ slug, title, titleEn, description, descriptio
     }
   }
 
-  const asset = await prisma.asset.create({ data })
+  const asset = await prisma.$transaction(async tx => {
+    const created = await tx.asset.create({ data })
+    await batchTransition(tx, [itemId], 'PUBLISHED', created.id)
+    return created
+  })
   console.log(`[BATCH][ASSET] Creado id=${asset.id} slug=${slug} title="${fullTitle}"`)
   return asset
 }
@@ -1490,6 +1495,7 @@ async function processMainQueueItem(item) {
     await updateItem({ mainStatus: 'OK', mainProgress: 100, error: 'Guardando en base de datos...' })
 
     const asset = await createAssetRecord({
+      itemId: item.id,
       slug: ctx.slug,
       title: item.title || ctx.friendlyName,
       titleEn: item.titleEn || item.title || ctx.friendlyName,

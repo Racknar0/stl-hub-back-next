@@ -1050,12 +1050,47 @@ model TelegramChannel {
   @@map("telegramchannel")
 }
 
+// Procedencia permanente. Sobrevive a la limpieza de la cola, el archivo y el trabajo.
+model TelegramFileHistory {
+  id           Int      @id @default(autoincrement())
+  channelName  String   @db.VarChar(255)
+  channelKey   String   @db.VarChar(270) // Peer estable de Telegram o alias en manifiestos antiguos
+  messageId    Int
+  mediaKey     String   @db.VarChar(64) // Un mensaje editado puede cambiar de adjunto
+  instance     Int      @default(0) // Copia adicional solicitada explícitamente o recuperada del histórico
+  originalName String   @db.Text
+  fileName     String   @db.VarChar(512)
+  sizeBytes    BigInt   @db.UnsignedBigInt
+  sha256       String?  @db.Char(64)
+  duplicateOf  Int?     // Coincidencia binaria con otro registro, sin borrar ninguno
+  status       String   @db.VarChar(24)
+  folder       String?  @db.VarChar(512)
+  batchItemId  Int?
+  assetId      Int?
+  jobId        Int?
+  downloadedAt DateTime? // Puede desconocerse en importaciones históricas
+  observedAt   DateTime @default(now())
+  lastSkipJob  Int?
+  skips        Int      @default(0)
+  updatedAt    DateTime @updatedAt
+
+  @@unique([channelKey, messageId, mediaKey, instance])
+  @@index([channelName, messageId])
+  @@index([fileName, status])
+  @@index([folder, status])
+  @@index([batchItemId])
+  @@index([assetId])
+  @@index([sha256])
+  @@map("telegramfilehistory")
+}
+
 // Descarga de Telegram en curso o interrumpida: permite retomarla sola al reiniciar el backend
 model TelegramDownloadJob {
   id          Int       @id @default(autoincrement())
   channelName String    @db.VarChar(255)
   startId     Int
   endId       Int
+  force       Boolean   @default(false) // Recuperación manual de un mensaje concreto
   status      String    @default("RUNNING") @db.VarChar(20) // RUNNING | COMPLETED | CANCELLED | FAILED
   resumeCount Int       @default(0) // veces que se retomó tras un reinicio (tope para no entrar en bucle)
   lastError   String?   @db.Text

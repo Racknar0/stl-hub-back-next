@@ -35,12 +35,13 @@ export function clearPartState(tempPath) {
 }
 
 // Devuelve los trozos hechos por worker si el estado guardado es válido para este mismo archivo, o null.
-export function loadPartState(tempPath, { msgId, fileSizeBytes, partSize, workers }) {
+export function loadPartState(tempPath, { msgId, fileSizeBytes, partSize, workers, sourceKey }) {
     try {
         if (!fs.existsSync(tempPath)) return null;
         const state = JSON.parse(fs.readFileSync(partStatePath(tempPath), 'utf8'));
         if (
             Number(state.msgId) !== Number(msgId) ||
+            state.sourceKey !== sourceKey ||
             Number(state.fileSizeBytes) !== Number(fileSizeBytes) ||
             Number(state.partSize) !== Number(partSize) ||
             Number(state.workers) !== Number(workers) ||

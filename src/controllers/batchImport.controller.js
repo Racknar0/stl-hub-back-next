@@ -10,6 +10,7 @@ import sharp from 'sharp';
 import { coverFirst } from '../services/batchPhotoPolicy.js';
 import { selectBatchCover } from '../services/batchQrReview.service.js';
 import { readReviews, changeReviews, recordDecision, blockedByCodex, cleanupReviews } from '../services/batchCodex.service.js';
+import { afterMove, batchTransition, linkBatch } from '../services/telegramFileHistory.service.js';
 import { collectFolderStats, newBatchPhotos } from '../services/batchFolderScan.service.js';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
 import { batchAccountLimitMb, batchAccountFreeMb, isActiveBatchBackup } from '../utils/batchAccountCapacity.js';
@@ -1001,6 +1002,7 @@ export const scanLocalDirectory = async (req, res) => {
         const rawBaseTitle = assetFolder ? assetFolder.replace(/_/g, ' ') : folder.replace(/_/g, ' ');
 
         if (existingItem) {
+          if (isTelegramSource && !assetFolder) await linkBatch(prisma, folder, existingItem.id);
           // Si ya existe en DRAFT o FAILED, corregir nombre y dejarlo listo para reintento.
           if (existingItem.status === 'DRAFT' || existingItem.status === 'FAILED') {
             const ownTitle = String(existingItem.title || rawBaseTitle || '').trim();
@@ -1110,6 +1112,7 @@ export const scanLocalDirectory = async (req, res) => {
               mainProgress: 0
             }
           });
+          if (isTelegramSource && !assetFolder) await linkBatch(prisma, folder, createdItem.id);
           queueBatchQrReview(createdItem).catch((error) => {
             console.error('[BATCH QR] No se pudo programar revisión:', error.message);
           });
@@ -1652,6 +1655,7 @@ export const decideCodexReview = (req, res) => withBatchQueueMutation(async () =
     const item = await prisma.batchImportItem.findUnique({ where:{ id }, select:{ status:true } });
     if (item?.status !== 'DRAFT') return res.status(409).json({ success:false, message:'El borrador ya no está disponible.' });
     const codex = changeReviews(data => recordDecision(data, id, action, version));
+    await afterMove(batchTransition(prisma, [id], action === 'discard' ? 'DISCARDED' : 'DRAFT'));
     return res.json({ success:true, codex });
   } catch (error) {
     return res.status(409).json({ success:false, message:error.message });
@@ -1926,6 +1930,7 @@ export const deleteBatchItem = async (req, res) => {
 
     // Borrar de BD
     await prisma.batchImportItem.delete({ where: { id: Number(id) } });
+    await afterMove(batchTransition(prisma, [Number(id)], 'DISCARDED'));
     removeCodexReviews([Number(id)]);
 
     // Actualizar totalItems del batch padre
@@ -1946,6 +1951,10 @@ export const purgeAll = async (req, res) => {
   try {
     // 1. Borrar todos los items y batches de la BD
     const deletedItems = await prisma.batchImportItem.deleteMany({});
+    await afterMove(prisma.telegramFileHistory.updateMany({
+      where: { status: 'DRAFT', assetId: null },
+      data: { status: 'DISCARDED' },
+    }));
     const deletedBatches = await prisma.batchImport.deleteMany({});
     changeReviews(data => cleanupReviews(data, new Set()));
 

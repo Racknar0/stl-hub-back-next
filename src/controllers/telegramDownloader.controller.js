@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import telegramDownloaderService from '../services/telegramDownloader.service.js';
+import { historyReport } from '../services/telegramFileHistory.service.js';
 import telegramCheckerService from '../services/telegramChecker.service.js';
 import { PrismaClient } from '@prisma/client';
 
@@ -306,10 +307,27 @@ export const scanWithLimit = async (req, res) => {
     }
 };
 
+export const getFileHistory = async (req, res) => {
+    const { channelName, messageId, assetId } = req.query;
+    const validId = v => typeof v === 'string' && /^[1-9]\d{0,9}$/.test(v) && Number(v) < 2147483648;
+    if ((channelName !== undefined && (typeof channelName !== 'string' || !channelName.trim() || channelName.length > 255)) ||
+        (!channelName && !assetId) || (messageId !== undefined && !validId(messageId)) || (assetId !== undefined && !validId(assetId))) {
+        return res.status(400).json({ success: false, message: 'Canal o identificador inválido' });
+    }
+    try {
+        const result = await historyReport(prisma, channelName, Number(messageId), Number(assetId));
+        return res.json({ success: true, ...result });
+    } catch {
+        return res.status(500).json({ success: false, message: 'No se pudo consultar el historial de Telegram' });
+    }
+};
+
 export const startDownload = async (req, res) => {
     try {
-        const { channelName, startId, endId } = req.body;
-        if (!channelName || !startId || !endId) {
+        const { channelName, startId, endId, force = false } = req.body;
+        if (typeof channelName !== 'string' || !channelName.trim() || channelName.length > 255 ||
+            ![startId, endId].every(id => Number.isSafeInteger(Number(id)) && Number(id) > 0 && Number(id) < 2147483647) ||
+            Number(startId) > Number(endId) || typeof force !== 'boolean' || (force && Number(startId) !== Number(endId))) {
             return res.status(400).json({ success: false, message: 'Faltan parámetros' });
         }
 
@@ -320,6 +338,7 @@ export const startDownload = async (req, res) => {
         // Corre en segundo plano; si se corta por la conexión con Telegram, se retoma sola.
         telegramDownloaderService.runDownload({
             channelName,
+            force,
             startId: Number(startId),
             endId: Number(endId)
         }, (progressData) => {

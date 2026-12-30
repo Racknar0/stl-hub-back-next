@@ -3,8 +3,11 @@ import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
 import { SEVEN_ZIP } from '../../utils/archiveExtractor.js';
+import { PrismaClient } from '@prisma/client';
+import { afterMove, trackFiles } from '../../services/telegramFileHistory.service.js';
 
 const router = express.Router();
+const prisma = new PrismaClient();
 
 const SOURCE_DIR = path.join(process.cwd(), 'uploads', 'telegram_downloads');
 const TARGET_DIR = path.join(process.cwd(), 'uploads', 'telegram_downloads_organized');
@@ -52,6 +55,27 @@ const readListing = async () => {
         }
     }
     result.sort((a, b) => compareNames(a.name, b.name));
+    // La etiqueta es informativa. Nunca se descarta una parte o una foto automáticamente.
+    const anchors = result.filter(file => file.type === 'anchor');
+    if (anchors.length) {
+        try {
+            for (let offset = 0; offset < anchors.length; offset += 500) {
+                const page = anchors.slice(offset, offset + 500);
+                const rows = await prisma.telegramFileHistory.findMany({
+                    where: { status: 'DOWNLOADED', fileName: { in: page.map(file => file.name) } },
+                    select: { fileName: true, duplicateOf: true }, orderBy: { id: 'asc' },
+                });
+                const ids = rows.map(r => r.duplicateOf).filter(Boolean);
+                if (!ids.length) continue;
+                const originals = await prisma.telegramFileHistory.findMany({
+                    where: { id: { in: ids } }, select: { id: true, channelName: true, messageId: true, assetId: true },
+                });
+                const byId = new Map(originals.map(o => [o.id, o]));
+                const byName = new Map(rows.map(r => [r.fileName, byId.get(r.duplicateOf)]));
+                for (const file of page) if (byName.has(file.name)) file.identicalTo = byName.get(file.name);
+            }
+        } catch (error) { console.error('[Telegram History] No se pudieron consultar las copias', error.code); }
+    }
     return result;
 };
 
@@ -114,7 +138,7 @@ router.get('/image', (req, res) => {
 });
 
 // Package selection
-router.post('/package', (req, res) => {
+router.post('/package', async (req, res) => {
     const { anchorName, filesToMove } = req.body;
     if (!anchorName || !filesToMove || !Array.isArray(filesToMove)) {
         return res.status(400).json({ error: 'Faltan parámetros' });
@@ -187,6 +211,7 @@ router.post('/package', (req, res) => {
         }
 
         invalidateListing();
+        await afterMove(trackFiles(prisma, mappings.map(m => m.original), ['DOWNLOADED', 'HELD'], 'ORGANIZED', folderName));
         res.json({ success: true, moved: movedCount, folder: folderName, destFolder, mappings });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -194,7 +219,7 @@ router.post('/package', (req, res) => {
 });
 
 // Delete file (move to .trash)
-router.post('/delete-file', (req, res) => {
+router.post('/delete-file', async (req, res) => {
     const { fileName } = req.body;
     if (!fileName) return res.status(400).json({ error: 'Falta fileName' });
     if (!isSafeName(fileName)) return res.status(400).json({ error: 'Nombre de archivo inválido' });
@@ -208,6 +233,7 @@ router.post('/delete-file', (req, res) => {
             if (!fs.existsSync(trashDir)) fs.mkdirSync(trashDir);
             fs.renameSync(filePath, trashPath);
             invalidateListing();
+            await afterMove(trackFiles(prisma, [fileName], ['DOWNLOADED', 'HELD'], 'TRASH'));
             return res.json({ success: true });
         }
         return res.status(404).json({ error: 'Archivo no encontrado' });
@@ -217,7 +243,7 @@ router.post('/delete-file', (req, res) => {
 });
 
 // Delete files por lotes (move to .trash): una sola petición; informa cuáles fallaron
-router.post('/delete-files', (req, res) => {
+router.post('/delete-files', async (req, res) => {
     const { fileNames } = req.body;
     if (!Array.isArray(fileNames) || fileNames.length === 0) {
         return res.status(400).json({ error: 'Falta fileNames' });
@@ -252,11 +278,12 @@ router.post('/delete-files', (req, res) => {
     }
 
     invalidateListing();
+    await afterMove(trackFiles(prisma, deleted, ['DOWNLOADED', 'HELD'], 'TRASH'));
     res.json({ success: failed.length === 0, deleted, failed, missing });
 });
 
 // Undo
-router.post('/undo', (req, res) => {
+router.post('/undo', async (req, res) => {
     const { type, destFolder: rawDestFolder, mappings, files } = req.body;
     const restored = []; // nombres originales que han vuelto a SOURCE_DIR (el front los reinserta sin recargar)
     try {
@@ -292,6 +319,7 @@ router.post('/undo', (req, res) => {
             }
         }
         invalidateListing();
+        await afterMove(trackFiles(prisma, restored, type === 'package' ? ['ORGANIZED', 'DRAFT', 'DISCARDED'] : ['TRASH'], 'DOWNLOADED'));
         res.json({ success: true, restored });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -471,7 +499,7 @@ router.get('/archive/entry', async (req, res) => {
 });
 
 // Purge SOURCE_DIR (remove all orphan files)
-router.delete('/purge', (req, res) => {
+router.delete('/purge', async (req, res) => {
     // Confirmación explícita: evita que una llamada accidental vacíe la carpeta (y la papelera de Deshacer)
     if (req.query.confirm !== 'PURGAR') {
         return res.status(400).json({ success: false, message: 'Falta confirmación (confirm=PURGAR)' });
@@ -488,6 +516,7 @@ router.delete('/purge', (req, res) => {
         }
         invalidateListing();
 
+        await afterMove(trackFiles(prisma, entries, ['DOWNLOADED'], 'TRASH'));
         res.json({ success: true, message: 'Carpeta purgada correctamente.' });
     } catch (error) {
         console.error('Error purging source directory:', error);
