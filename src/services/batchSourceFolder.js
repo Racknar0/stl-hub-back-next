@@ -1,5 +1,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
+
+export function batchPreviewKey(relative) {
+  return createHash('sha256').update(relative.split(path.sep).join('/')).digest('hex')
+}
 
 // Los ZIP de macOS pueden traer metadatos ._foto.jpg y ._pieza.zip junto al archivo real.
 // Solo excluir la cabecera binaria AppleDouble. Una foto real sigue pasando por QR y texto.
@@ -22,6 +27,8 @@ export function isAppleDouble(file) {
 export function telegramFolderFromPhotos(root, batchName, item) {
   if (!batchName || item.folderName !== '' || !Array.isArray(item.images) || !item.images.length) return null
   const paths = item.images.map(image => typeof image === 'string' ? image.split('/') : [])
+    .filter(parts => parts[0] !== 'batch_previews')
+  if (!paths.length) return null
   const name = paths[0][1]
   if (!name || name === batchName || name.toLowerCase() !== batchName.toLowerCase()) return null
   if (paths.some(parts => parts.length < 3 || parts[0] !== path.basename(root) || parts[1] !== name ||

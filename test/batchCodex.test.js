@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { blockedByCodex, importReviews, recordDecision, readReviews, changeReviews, cleanupReviews } from '../src/services/batchCodex.service.js';
+import { batchPreviewKey } from '../src/services/batchSourceFolder.js';
 
 const report = [{id:7,folder:'original',reason:'Otra escala',state:'review',candidateId:12},
   {id:8,folder:'anterior',reason:'Copia',state:'archive'}];
@@ -32,4 +33,11 @@ test('Las decisiones sobreviven al reinicio y a reimportar. Una pestaña vieja n
 });
 test('Rechaza una revisión para otra carpeta',()=>{
   assert.throws(()=>importReviews({items:{},history:[]},[{...report[0],folder:'otra'}],drafts,new Map(),'test'));
+});
+test('Una foto extraída del ZIP identifica exactamente su carpeta de Telegram', () => {
+  const key = batchPreviewKey('telegram_downloads_organized/original');
+  const internal = new Map([[7, { status:'DRAFT', images:['batch_previews/' + key + '/render.jpg'] }]]);
+  const apply = folder => importReviews({items:{},history:[]},[{...report[0],folder}],internal,new Map(),'test');
+  assert.equal(apply('original'), 1);
+  assert.throws(() => apply('otra'));
 });

@@ -22,6 +22,17 @@ Registra hora, canal, nombres, tamaños, identificadores, carpetas existentes y 
 
 ## 3. Borradores y Similares
 
+### Inspección automática de la descarga
+
+El escaneo prepara la entrega antes de repartir cuentas. El worker vuelve a comprobar el origen al subir y aprovecha la preparación anterior si sigue vigente. No se necesita un botón adicional ni se aprueba automáticamente ningún aviso de QR, permisos, contenido o duplicados.
+
+- Dentro de cada carpeta se comprueban los volúmenes, las firmas y los comprimidos anidados. Nunca ejecutes lo que contienen. Se separan los renders para la galería y se excluyen de la descarga los ejecutables, scripts, accesos directos y anuncios detectados. Se conservan las texturas identificadas, proyectos 3D, instrucciones, créditos y licencias. La clasificación es preventiva y no equivale a un antivirus.
+- Si un ZIP, RAR o 7z único está limpio se puede entregar tal cual. Cuando sea posible se quitan entradas de una copia del ZIP sin recomprimir las mallas. En los otros casos se prepara un 7z con compresión rápida para piezas sueltas y sin recomprimir archivos ya empaquetados. Pueden quedar comprimidos limpios dentro de la descarga.
+- Para proteger las piezas, una entrega ilegible, incompleta, cifrada, sin modelo reconocido o sin foto válida se omite. Las demás continúan. Consulta `skippedPackages` en la respuesta del escaneo y en el resultado de `scan-status`. Informa del motivo y conserva los originales. No purgues ni fuerces la inclusión del paquete. Si estaba en la tabla desde antes, el worker vuelve a validar su contenido y evita subirlo si sigue fallando.
+- El peso de cada ficha escaneada corresponde al archivo preparado. Las fotos internas pueden figurar bajo `batch_previews/`. El paquete temporal está en `tmp/batch-packages/`, fuera de las descargas públicas. No edites esos temporales. Tras una subida correcta se limpia el origen solo si sigue coincidiendo con lo inspeccionado.
+
+### Revisión del lote
+
 1. Escanea el origen Telegram. Comprueba /api/batch-imports/scan-status y la cola. Vincula los nuevos ID a las carpetas del manifiesto antes de actuar. Reescanea si se añadieron fotos. Evita incluir borradores ajenos durante operaciones globales.
 2. Completa metadatos con el flujo habitual. Revisa títulos ES/EN, descripción, categorías, etiquetas y clasificación adulta. Nunca uses «adult swim» como sinónimo de «adultos». Mantén la clasificación de contenido adulto cuando corresponda. No publiques contenido prohibido o sin autorización. No inventes datos de impresión.
 3. Compara la galería con los candidatos de Similares publicados. Prioriza pose, base, escultura y contenido del paquete. El porcentaje por sí solo no basta. Conserva distintas versiones o escalas y señala las dudas. No borres el modelo del catálogo.

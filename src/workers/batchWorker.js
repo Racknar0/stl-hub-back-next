@@ -1,13 +1,8 @@
 /**
  * batchWorker.js  –  Worker de procesamiento masivo (Batch Import)
  *
- * Flujo por cada BatchImportItem con status=PENDING:
- *   1. Extraer .rar/.zip/.7z internos
- *   2. Re-comprimir TODO en un único {slug}.7z (LZMA2 nivel 3)
- *   3. Subir a MEGA Main (proxy + stall detection)
- *   4. Replicar a cuentas Backup (proxy + stall detection)
- *   5. Crear registro Asset en BD
- *   6. Limpiar archivos locales
+ * Inspecciona y prepara la entrega antes de subir. El escaneo y MAIN comparten
+ * el mismo paquete verificado. BACKUP reutiliza el archivo de MAIN.
  *
  * Subidas en serie: Main1 → Main2 → … → Backup1 → Backup2 → …
  * NO interfiere con el uploader principal.
@@ -36,12 +31,12 @@ import {
 import { inspectBatchQrImage, blurBatchQrImage } from '../services/batchQrDetector.service.js'
 import { inspectBatchPhotoImage } from '../services/batchPhotoOcr.service.js'
 import { coverFirst, riskFor } from '../services/batchPhotoPolicy.js'
-import { isAppleDouble, telegramFolderFromPhotos } from '../services/batchSourceFolder.js'
+import { telegramFolderFromPhotos } from '../services/batchSourceFolder.js'
+import { batchSourceUnchanged, finishBatchPackage, packageMatchesPhotos, prepareBatchPackage } from '../services/batchPackage.service.js'
 import { batchTransition } from '../services/telegramFileHistory.service.js'
 import { batchQrReviewRequired, getValidatedBatchQrReview, queueBatchQrReview } from '../services/batchQrReview.service.js'
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js'
 import { runCmd, attachAutoAcceptTerms, safeMkdir } from '../utils/megaCmd.js'
-import { extractArchiveWithFallback, run7z } from '../utils/archiveExtractor.js'
 import { parseSizeToMB, parseStorageFromDfText } from '../utils/megaDfParser.js'
 import { killProcessTreeBestEffort } from '../utils/megaTransfer.js'
 import { megaLoginFull, megaLogoutSafe } from '../utils/megaSession.js'
@@ -62,8 +57,6 @@ const STALL_TIMEOUT_MS = Number(process.env.MEGA_STALL_TIMEOUT_MS) || 5 * 60 * 1
 const MAX_STALL_RETRIES = 4
 const MEGA_CMD_TIMEOUT_MS = Number(process.env.MEGA_CMD_TIMEOUT_MS) || 90_000
 const UPLOAD_PROGRESS_HEARTBEAT_MS = Number(process.env.BATCH_PROGRESS_HEARTBEAT_MS) || 10_000
-const ARCHIVE_EXTS = ['.rar', '.zip', '.7z', '.tar', '.gz', '.tgz']
-const IMAGE_EXTS   = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tiff']
 const NOTIFICATION_BODY_MAX = 0
 let activeMegaSessionAccountId = 0
 let activeMegaProxyUrl = ''
@@ -602,17 +595,6 @@ function megaExportLink(remoteFile) {
   })
 }
 
-function getAllFiles(dir) {
-  let results = []
-  try {
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      const p = path.join(dir, e.name)
-      if (e.isFile()) results.push(p)
-      else if (e.isDirectory()) results.push(...getAllFiles(p))
-    }
-  } catch {}
-  return results
-}
 
 function slugify(str) {
   return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
@@ -830,56 +812,7 @@ async function resolveTagConnectIds(rawTags) {
   return connectIds
 }
 
-// ──────────────────── EXTRACT + RECOMPRESS ────────────────────
-
-async function extractInnerArchives(folderPath) {
-  const archives = getAllFiles(folderPath).filter(f => ARCHIVE_EXTS.includes(path.extname(f).toLowerCase()) && !isAppleDouble(f))
-  for (const arc of archives) {
-    try {
-      const extraction = await extractArchiveWithFallback(arc, path.dirname(arc))
-      fs.unlinkSync(arc)
-      console.log(`[BATCH][EXTRACT] OK ${path.basename(arc)} (tool=${extraction.tool})`)
-    } catch (e) { console.error(`[BATCH][EXTRACT] Error ${path.basename(arc)}: ${e.message}`) }
-  }
-}
-
-// Empaquetado final en 7z (LZMA2) nivel 3. Antes era ZIP sin compresión (-mx0): lo subido ocupaba
-// de media 2,3 veces el original y llenaba las cuentas MEGA. Prueba del 20-nov-2026 con 1,18 GB
-// extraídos: ZIP -mx0 1.179 MB en 2 s · 7z -mx3 523 MB en 72 s (4 hilos).
-const ARCHIVE_EXT = '7z'
-const ARCHIVE_COMPRESS_THREADS = 4               // hilos de 7z; deja libres núcleos para web, API y MySQL
-const ARCHIVE_COMPRESS_MS_PER_GB = 3 * 60 * 1000 // margen por GB extraído (medido ~1 min/GB)
-const ARCHIVE_COMPRESS_MIN_TIMEOUT_MS = 10 * 60 * 1000
-
-function folderSizeBytes(folderPath) {
-  return getAllFiles(folderPath).reduce((sum, f) => {
-    try { return sum + fs.statSync(f).size } catch { return sum }
-  }, 0)
-}
-
-function stagingArchivePathFor(slug) {
-  return path.join(STAGING_DIR, `${slug}.${ARCHIVE_EXT}`)
-}
-
-async function recompressFolder(folderPath, outputPath, folderBytes = folderSizeBytes(folderPath)) {
-  fs.mkdirSync(STAGING_DIR, { recursive: true })
-  // 7z "a" añade a un archivo existente: se parte siempre de cero.
-  if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath)
-
-  const gb = folderBytes / (1024 ** 3)
-  const timeoutMs = Math.max(ARCHIVE_COMPRESS_MIN_TIMEOUT_MS, Math.ceil(gb) * ARCHIVE_COMPRESS_MS_PER_GB)
-  const startedAt = Date.now()
-  await run7z(
-    ['a', `-t${ARCHIVE_EXT}`, outputPath, path.join(folderPath, '*'), '-r', '-mx3', `-mmt=${ARCHIVE_COMPRESS_THREADS}`],
-    { timeoutMs },
-  )
-
-  const outMB = fs.statSync(outputPath).size / (1024 * 1024)
-  const inMB = folderBytes / (1024 * 1024)
-  const secs = Math.round((Date.now() - startedAt) / 1000)
-  console.log(`[BATCH][RECOMPRESS] OK → ${path.basename(outputPath)} (${outMB.toFixed(1)} MB de ${inMB.toFixed(1)} MB extraídos, ${secs} s)`)
-  return { outputPath, ext: ARCHIVE_EXT }
-}
+// Galería de la web. El archivo de descarga se prepara por separado.
 
 function getFileHash(filePath) {
   try {
@@ -897,8 +830,8 @@ class BatchQrReviewRequired extends Error {
   }
 }
 
-async function extractImages(folderPath, slug, item, qrReview) {
-  const allImages = getAllFiles(folderPath).filter(f => IMAGE_EXTS.includes(path.extname(f).toLowerCase()) && !isAppleDouble(f))
+async function extractImages(photos, slug, item, qrReview) {
+  const allImages = photos.map(image => path.resolve(UPLOADS_DIR, image))
   const saved = []
   if (!allImages.length) return saved
 
@@ -959,7 +892,7 @@ async function extractImages(folderPath, slug, item, qrReview) {
   fs.mkdirSync(imgDir, { recursive: true })
   fs.mkdirSync(thumbsDir, { recursive: true })
 
-  // Convertir a WebP igual que el uploader (700px max, quality 80)
+  // Copias WebP para la galería.
   for (let i = 0; i < images.length; i++) {
     const outName = `${Date.now()}_${i}.webp`
     const dest = path.join(imgDir, outName)
@@ -1262,13 +1195,11 @@ async function createAssetRecord({ itemId, slug, title, titleEn, description, de
 
 async function prepareItemForMain(item, updateItem, artifacts = {}) {
   const batchFolder = await prisma.batchImport.findUnique({ where: { id: item.batchId } })
-  // Resolver ruta: buscar primero en batch_imports (SCP), luego en telegram_downloads_organized
-  let folderPath = path.join(BATCH_DIR, batchFolder?.folderName || '', item.folderName)
-  if (!fs.existsSync(folderPath)) {
-    const altPath = path.join(TELEGRAM_DIR, batchFolder?.folderName || '', item.folderName)
-    if (fs.existsSync(altPath)) folderPath = altPath
-    else folderPath = telegramFolderFromPhotos(TELEGRAM_DIR, batchFolder?.folderName, item) || folderPath
-  }
+  if (!batchFolder?.folderName) throw Error('Lote sin carpeta de origen')
+  const sources = [BATCH_DIR, TELEGRAM_DIR].map(root => path.join(root, batchFolder.folderName, item.folderName))
+    .filter(folder => fs.existsSync(folder) && packageMatchesPhotos(folder, item.images))
+  if (sources.length > 1) throw Error('Origen ambiguo entre Telegram y SCP')
+  const folderPath = sources[0] || telegramFolderFromPhotos(TELEGRAM_DIR, batchFolder.folderName, item)
   const friendlyName = item.title || item.folderName || `item-${item.id}`
   const titleForSlug = ensurePrefixedTitle(friendlyName)
   const baseSlug = safeSlugLikeUploader(titleForSlug) || slugify(item.folderName || friendlyName)
@@ -1299,22 +1230,19 @@ async function prepareItemForMain(item, updateItem, artifacts = {}) {
   const qrReview = needsQrReview ? await getValidatedBatchQrReview(item) : null
   if (qrReview && qrReview.status !== 'ready') throw new BatchQrReviewRequired()
 
-  await updateItem({ error: 'Extrayendo archivos internos...', mainStatus: 'EXTRACTING' })
-  await extractInnerArchives(folderPath)
+  await updateItem({ error: 'Comprobando el contenido del paquete...', mainStatus: 'EXTRACTING' })
+  const packed = await prepareBatchPackage(folderPath)
+  const archiveSizeBytes = packed.bytes
+  await updateItem({ error: 'Procesando imágenes...', pesoMB: archiveSizeBytes / (1024 ** 2) })
+  const imagePaths = await extractImages(packed.images, slug, item, qrReview)
+  if (!imagePaths.length) throw Error('Sin galería válida para publicar el modelo')
 
-  await updateItem({ error: 'Procesando imágenes...' })
-  const imagePaths = await extractImages(folderPath, slug, item, qrReview)
-
-  // El marcador va antes de comprimir: si el backend se reinicia a mitad (tarda minutos),
-  // el arranque borra el .7z a medio hacer.
-  const stagingArchivePath = stagingArchivePathFor(slug)
+  const stagingArchivePath = path.join(STAGING_DIR, crypto.randomUUID() + '.' + packed.ext)
   artifacts.stagingPath = stagingArchivePath
   writeInProgressMarker(item.id, artifacts)
-  const folderBytes = folderSizeBytes(folderPath)
-  const estimatedMin = Math.max(1, Math.ceil(folderBytes / (1024 ** 3)))
-  await updateItem({ error: `Comprimiendo archivo final (7z, ~${estimatedMin} min)...`, mainStatus: 'COMPRESSING' })
-  const packed = await recompressFolder(folderPath, stagingArchivePath, folderBytes)
-  const archiveSizeBytes = fs.statSync(stagingArchivePath).size
+  await fs.promises.copyFile(packed.archive, stagingArchivePath, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
+  if (fs.statSync(stagingArchivePath).size !== archiveSizeBytes) throw Error('El tamaño del paquete cambió durante la copia')
+  if (!await batchSourceUnchanged(folderPath, packed.version)) throw Error('El origen cambió al preparar la subida')
 
   // -- SMART AUTO DISTRIBUTION: reasignación en bloque con validación de backups --
   const archiveSizeMb = archiveSizeBytes / (1024 * 1024)
@@ -1442,6 +1370,7 @@ async function prepareItemForMain(item, updateItem, artifacts = {}) {
 
   return {
     folderPath,
+    sourceVersion: packed.version,
     friendlyName,
     slug,
     imagePaths,
@@ -1529,28 +1458,16 @@ async function processMainQueueItem(item) {
     }
 
     try { if (fs.existsSync(ctx.stagingArchivePath)) fs.unlinkSync(ctx.stagingArchivePath) } catch {}
-    try { if (fs.existsSync(ctx.folderPath)) fs.rmSync(ctx.folderPath, { recursive: true, force: true }) } catch {}
+    try {
+      if (!await finishBatchPackage(ctx.folderPath, ctx.sourceVersion)) {
+        console.warn('[BATCH][PACKAGE] Origen modificado durante la subida, conservado', item.id)
+      }
+    } catch (err) { console.warn('[BATCH][PACKAGE] Limpieza:', err.message) }
     console.log(`[BATCH][MAIN][OK] item=${item.id} asset=${asset.id}`)
 
     // ── AUTO-CLEANUP si no hay fase backup ──
     if (!hasBackups) {
       try {
-        const batchRecord = await prisma.batchImport.findUnique({
-          where: { id: item.batchId },
-          select: { folderName: true },
-        })
-        const batchFolder = String(batchRecord?.folderName || '').trim()
-        const itemFolder = String(item.folderName || '').trim()
-
-        if (batchFolder && itemFolder) {
-          for (const baseDir of [BATCH_DIR, TELEGRAM_DIR]) {
-            const fp = path.join(baseDir, batchFolder, itemFolder)
-            try {
-              if (fs.existsSync(fp)) fs.rmSync(fp, { recursive: true, force: true })
-            } catch {}
-          }
-        }
-
         await prisma.batchImportItem.delete({ where: { id: item.id } })
         console.log(`[BATCH][AUTO-CLEANUP] Item #${item.id} eliminado de BD (Main OK, sin backups)`)
       } catch (cleanupErr) {
@@ -1799,22 +1716,7 @@ async function processBackupsForCompletedItem(item) {
         select: { folderName: true },
       })
       const batchFolder = String(batchRecord?.folderName || '').trim()
-      const itemFolder = String(item.folderName || '').trim()
-
-      if (batchFolder && itemFolder) {
-        for (const baseDir of [BATCH_DIR, TELEGRAM_DIR]) {
-          const folderPath = path.join(baseDir, batchFolder, itemFolder)
-          try {
-            if (fs.existsSync(folderPath)) {
-              fs.rmSync(folderPath, { recursive: true, force: true })
-              console.log(`[BATCH][AUTO-CLEANUP] Carpeta borrada: ${folderPath}`)
-            }
-          } catch (e) {
-            console.warn(`[BATCH][AUTO-CLEANUP] Error borrando carpeta: ${e.message}`)
-          }
-        }
-      }
-
+      // MAIN retiró la fuente verificada. Ya podría haber otra entrega con el mismo nombre.
       await prisma.batchImportItem.delete({ where: { id: item.id } })
       console.log(`[BATCH][AUTO-CLEANUP] Item #${item.id} eliminado de BD (Main+Backup OK)`)
 

@@ -36,6 +36,7 @@ data/live-translate/
 # Test prod credentials and scripts
 test_prod/
 tmp/batch-qr/
+tmp/batch-packages/
 tmp/batch-ocr-venv/
 
 # Fuentes privadas de compilaciones

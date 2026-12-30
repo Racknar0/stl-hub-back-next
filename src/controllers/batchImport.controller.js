@@ -12,6 +12,7 @@ import { selectBatchCover } from '../services/batchQrReview.service.js';
 import { readReviews, changeReviews, recordDecision, blockedByCodex, cleanupReviews } from '../services/batchCodex.service.js';
 import { afterMove, batchTransition, linkBatch } from '../services/telegramFileHistory.service.js';
 import { collectFolderStats, newBatchPhotos } from '../services/batchFolderScan.service.js';
+import { clearBatchPackage, prepareBatchPackage } from '../services/batchPackage.service.js';
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js';
 import { batchAccountLimitMb, batchAccountFreeMb, isActiveBatchBackup } from '../utils/batchAccountCapacity.js';
 import { getBatchQrReview, getBatchQrReviewSummary, getBlockedBatchQrReviews, requireBatchQrReviewsForQueue, decideBatchQrFinding, approveBatchQrHandle, approveAllPendingBatchQrFindings, normalizeBatchQrHandle, queueBatchQrReview, retryBatchQrReview, rescanBatchPhotos, excludeBatchGalleryImage, normalizeBatchImagePath, getBatchGalleryExcludedPaths } from '../services/batchQrReview.service.js';
@@ -540,6 +541,8 @@ function buildAiScanItemFromBatchItem(item) {
 // POST /api/batch-imports/scan
 export const scanLocalDirectory = async (req, res) => {
   const extractedArchivesThisRun = [];
+  const skippedPackages = [];
+  const preserveArchives = new Set();
   let stopScanWatchdog = () => {};
 
   // Determinar directorio fuente: 'telegram' usa la carpeta del Organizer, default usa batch_imports (SCP)
@@ -841,7 +844,8 @@ export const scanLocalDirectory = async (req, res) => {
         subEntries = [];
       }
       const assetFolders = subEntries.filter((e) => e.isDirectory()).map((e) => e.name);
-      const foldersToProcess = assetFolders.length > 0 ? assetFolders : [''];
+      // El Organizer ya agrupó cada entrega. Sus subcarpetas son piezas de esa entrega.
+      const foldersToProcess = !isTelegramSource && assetFolders.length > 0 ? assetFolders : [''];
       return { folder, batchPath, foldersToProcess };
     });
 
@@ -952,7 +956,7 @@ export const scanLocalDirectory = async (req, res) => {
 
         const assetPath = path.join(batchPath, assetFolder);
         const stats = collectFolderStats(assetPath, UPLOADS_DIR);
-        const statsMB = Number((Number(stats.totalBytes || 0) / (1024 * 1024)).toFixed(2));
+        let statsMB = Number(stats.totalBytes || 0) / (1024 * 1024);
         console.info(`[BATCH SCAN][ITEM][STATS] path=${phaseItemLabel} files=${Number(stats.fileCount || 0)} sizeMB=${statsMB}`);
         const isEmptyAssetFolder = Number(stats.fileCount || 0) <= 0;
 
@@ -999,6 +1003,24 @@ export const scanLocalDirectory = async (req, res) => {
           continue;
         }
 
+        // Inspeccionar antes de ofrecer la ficha a Auto distribuir. Un fallo en una
+        // entrega no elimina su origen ni cancela las demás del lote.
+        if (!existingItem || ['DRAFT', 'FAILED'].includes(existingItem.status)) {
+          try {
+            const prepared = await prepareBatchPackage(assetPath);
+            stats.images = prepared.images;
+            statsMB = prepared.bytes / (1024 * 1024);
+          } catch (error) {
+            const reason = error.code != null ? 'No se pudo comprobar el contenido del paquete' :
+              String(error.message).split('\n')[0].slice(0, 180);
+            skippedPackages.push({ folder: phaseItemLabel, reason });
+            preserveArchives.add(batchPath);
+            console.warn('[BATCH SCAN][SKIP]', phaseItemLabel, reason);
+            if (existingItem) itemsCount++;
+            continue;
+          }
+        }
+
         const rawBaseTitle = assetFolder ? assetFolder.replace(/_/g, ' ') : folder.replace(/_/g, ' ');
 
         if (existingItem) {
@@ -1034,9 +1056,9 @@ export const scanLocalDirectory = async (req, res) => {
               { log: false }
             );
             const additions = newBatchPhotos(existingItem, stats.images);
+            updateData.pesoMB = statsMB;
             if (additions.length) {
               updateData.images = [...(existingItem.images ?? []), ...additions];
-              updateData.pesoMB = statsMB;
             }
 
             // Si alguien editó o encoló el modelo durante el escaneo, respetar su versión.
@@ -1044,9 +1066,9 @@ export const scanLocalDirectory = async (req, res) => {
               where: { id: existingItem.id, status: existingItem.status, updatedAt: existingItem.updatedAt },
               data: updateData,
             });
+            if (count) existingItem.pesoMB = statsMB;
             if (count && additions.length) {
               existingItem.images = updateData.images;
-              existingItem.pesoMB = statsMB;
               queueBatchQrReview(existingItem).catch((error) => {
                 console.error('[BATCH QR] No se pudo programar revisión:', error.message);
               });
@@ -1189,7 +1211,7 @@ export const scanLocalDirectory = async (req, res) => {
     let cleanupProgress = 0;
     for (const extracted of extractedArchivesThisRun) {
       try {
-        if (fs.existsSync(extracted.arcPath)) {
+        if (!preserveArchives.has(extracted.extractDir) && fs.existsSync(extracted.arcPath)) {
           fs.unlinkSync(extracted.arcPath);
           deletedArchivesCount += 1;
         }
@@ -1213,7 +1235,7 @@ export const scanLocalDirectory = async (req, res) => {
     console.info(`[BATCH SCAN][DONE] nuevos=${newlyQueuedCount} comprimidos-borrados=${deletedArchivesCount}/${extractedArchivesThisRun.length} itemsDetectados=${aiScannedItems.length}`);
 
     completeBatchScanStatus({
-      message: `Escaneo completado: detectados=${aiScannedItems.length}, nuevos=${newlyQueuedCount}`,
+      message: `Escaneo completado: detectados=${aiScannedItems.length}, nuevos=${newlyQueuedCount}, omitidos=${skippedPackages.length}`,
       current: 1,
       total: 1,
       percent: 100,
@@ -1225,6 +1247,7 @@ export const scanLocalDirectory = async (req, res) => {
       result: {
         newlyQueuedCount,
         scannedItemsCount: aiScannedItems.length,
+        skippedPackages,
         deletedArchivesCount,
         processedArchivesCount: extractedArchivesThisRun.length,
       },
@@ -1232,9 +1255,10 @@ export const scanLocalDirectory = async (req, res) => {
 
     return res.json({
       success: true,
-      message: `Escaneo completado. Se detectaron ${aiScannedItems.length} item(s) y se encolaron ${newlyQueuedCount} nuevos.`,
+      message: `Escaneo completado. Se detectaron ${aiScannedItems.length} y se encolaron ${newlyQueuedCount} nuevos. Omitidos por inspección: ${skippedPackages.length}.`,
       newlyQueuedCount,
       scannedItemsCount: aiScannedItems.length,
+      skippedPackages,
       deletedArchivesCount,
       processedArchivesCount: extractedArchivesThisRun.length,
     });
@@ -1918,6 +1942,7 @@ export const deleteBatchItem = async (req, res) => {
       try {
         if (fs.existsSync(folderPath)) {
           fs.rmSync(folderPath, { recursive: true, force: true });
+          await clearBatchPackage(folderPath);
           console.log(`[BATCH DELETE] Carpeta borrada: ${folderPath}`);
           break;
         }
@@ -1960,7 +1985,8 @@ export const purgeAll = async (req, res) => {
 
     // 2. Vaciar las carpetas solicitadas del disco
     const UPLOADS_DIR = path.resolve('uploads');
-    const foldersToClear = ['batch_imports', 'tmp', 'sync-cache', 'batch_staging', 'archives'];
+    const foldersToClear = ['batch_imports', 'tmp', 'sync-cache', 'batch_staging', 'batch_previews', 'archives'];
+    await fs.promises.rm(path.resolve('tmp', 'batch-packages'), { recursive: true, force: true });
 
     for (const folderName of foldersToClear) {
       const folderPath = path.join(UPLOADS_DIR, folderName);
@@ -2011,6 +2037,7 @@ export const purgeCompleted = async (req, res) => {
         try {
           if (fs.existsSync(folderPath)) {
             fs.rmSync(folderPath, { recursive: true, force: true });
+            await clearBatchPackage(folderPath);
             foldersDeleted++;
             console.log(`[BATCH PURGE] Carpeta borrada: ${folderPath}`);
           }

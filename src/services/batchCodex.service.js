@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { batchPreviewKey } from './batchSourceFolder.js';
 
 const file = path.resolve('data/batch-codex.json');
 const states = ['review', 'clear', 'keep', 'discard'];
@@ -66,7 +67,9 @@ export function importReviews(data, rows, drafts, assets, report) {
       if (!data.history.some(h => h.id === id)) data.history.push({ ...info, id, title });
       continue;
     }
-    if (!item || item.status !== 'DRAFT' || !item.images?.some(f => f.split('/').includes(folder))) {
+    const preview = 'batch_previews/' + batchPreviewKey('telegram_downloads_organized/' + folder) + '/';
+    if (!item || item.status !== 'DRAFT' || !item.images?.some(f =>
+      f.startsWith('batch_previews/') ? f.startsWith(preview) : f.split('/').includes(folder))) {
       throw Error('Borrador o carpeta distintos ' + id);
     }
     if (data.items[id]) continue; // Una reimportación nunca pisa una decisión manual.
