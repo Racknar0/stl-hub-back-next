@@ -690,7 +690,7 @@ export const listBackupCandidates = async (req, res) => {
 export const logoutAccount = async (_req, res) => {
   try {
     console.log('[ACCOUNTS] logout request');
-    try { await runCmd('mega-logout', ['--hard-logout']); console.log('[ACCOUNTS] logout ok'); } catch (e) { console.warn('[ACCOUNTS] logout warn:', String(e.message).slice(0,200)); }
+    try { await withMegaLock(() => runCmd('mega-logout', ['--hard-logout']), 'ACCOUNT-LOGOUT'); console.log('[ACCOUNTS] logout ok'); } catch (e) { console.warn('[ACCOUNTS] logout warn:', String(e.message).slice(0,200)); }
     return res.json({ message: 'Logged out' })
   } catch (e) {
     console.error('[ACCOUNTS] Error logging out:', e);

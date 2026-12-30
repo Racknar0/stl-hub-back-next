@@ -19,6 +19,8 @@ import path from 'path'
 import { spawn, execSync } from 'child_process'
 import sharp from 'sharp'
 import crypto from 'crypto'
+import { duringUpload } from '../utils/uploadsActiveFlag.js'
+import { assertMegaAccount } from '../utils/megaIntegrity.js'
 import { withMegaLock, cancelPendingAutoLogout } from '../utils/megaQueue.js'
 import { applyMegaProxy, listMegaProxies, getStickyProxyForAccount } from '../utils/megaProxy.js'
 import { decryptToJson } from '../utils/cryptoUtils.js'
@@ -401,12 +403,7 @@ async function refreshMainAccountStorageMetrics(mainAccount, extraCtx = '') {
     return null
   }
 
-  const prevUsed = toSafeNumber(mainAccount?.storageUsedMB, 0)
-  const prevTotal = toSafeNumber(mainAccount?.storageTotalMB, 0)
-  if (!storageUsedMB && prevUsed > 0) storageUsedMB = prevUsed
-  if (!storageTotalMB && prevTotal > 0) storageTotalMB = prevTotal
-  // Never infer capacity from usage; keep the previous metric if quota is unavailable.
-  if (!storageTotalMB) return null
+  if (!(storageTotalMB > 0)) return null
 
   try {
     const updated = await prisma.megaAccount.update({
@@ -454,7 +451,7 @@ async function ensureMegaSessionForAccount(payload, accountId, ctx, opts = {}) {
 
   if (!forceRelogin && activeMegaSessionAccountId === Number(accountId)) {
     try {
-      await runCmd('mega-whoami', [], { timeoutMs: Math.min(MEGA_CMD_TIMEOUT_MS, 20_000) })
+      await assertMegaAccount(prisma, runCmd, accountId)
       console.log(`[BATCH][LOGIN][SKIP] sesión reutilizada accId=${accountId} ${ctx}`)
       return
     } catch {
@@ -1126,6 +1123,7 @@ async function uploadToAccountWithRetry({ archivePath, slug, account, role, onPr
           )
         }
 
+        await assertMegaAccount(prisma, runCmd, account.id)
         await safeMkdir(remotePath)
         forceReloginNextAttempt = false
         forceSkipLastProxy = false
@@ -1143,6 +1141,7 @@ async function uploadToAccountWithRetry({ archivePath, slug, account, role, onPr
           isLastAttempt: attempt === MAX_STALL_RETRIES,
         })
 
+        await assertMegaAccount(prisma, runCmd, account.id)
         // Link público solo en role=main
         if (role === 'main') {
           try {
@@ -1196,7 +1195,7 @@ async function uploadToAccountWithRetry({ archivePath, slug, account, role, onPr
         forceReloginNextAttempt = true
         activeMegaSessionAccountId = 0 // reset tracker so ensureMegaSession does full logout→login
         console.warn(`[BATCH][${role.toUpperCase()}][RECOVERY] 'Already logged in' detectado, forzando logout+relogin accId=${account.id}`)
-        try { await megaLogoutSafe(`ALREADY_LOGGED_IN_RECOVERY acc ${account.id}`) } catch {}
+        // Se cierra la sesión al reintentar, con el bloqueo adquirido.
       }
 
       if (attempt >= MAX_STALL_RETRIES) {
@@ -1904,7 +1903,7 @@ export async function startBatchWorker() {
           await sleep(3000)
           continue
         }
-        await processMainQueueItem(nextMainItem)
+        await duringUpload('batch-main', () => processMainQueueItem(nextMainItem))
         await sleep(1500)
         continue
       }
@@ -1920,7 +1919,7 @@ export async function startBatchWorker() {
       })
 
       if (nextBackupItem) {
-        await processBackupsForCompletedItem(nextBackupItem)
+        await duringUpload('batch-backup', () => processBackupsForCompletedItem(nextBackupItem))
         await sleep(1500)
         continue
       }

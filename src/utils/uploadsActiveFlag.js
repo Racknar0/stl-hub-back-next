@@ -51,3 +51,21 @@ export function startUploadsActive(label=''){
 
 
 export function isUploadsActive(){ return activeCount > 0 }
+
+export function hasRecentUploads() {
+  if (activeCount > 0) return true
+  for (const file of [FLAG_PATH, path.join(UPLOADS_DIR, 'uploads-active.lock')]) {
+    try {
+      const age = Date.now() - fs.statSync(file).mtimeMs
+      if (age < (Number(process.env.UPLOADS_ACTIVE_MAX_IDLE_MIN) || 60) * 60000) return true
+    } catch (e) {
+      if (e.code !== 'ENOENT') return true
+    }
+  }
+  return false
+}
+
+export async function duringUpload(label, fn) {
+  const stop = startUploadsActive(label)
+  try { return await fn() } finally { stop() }
+}

@@ -19,8 +19,8 @@
  *   await megaLogoutSafe('mi-contexto');
  */
 import { execSync } from 'child_process';
-import fs from 'fs';
-import path from 'path';
+import { hasRecentUploads } from './uploadsActiveFlag.js';
+import { assertMegaAccount } from './megaIntegrity.js';
 import { runCmd } from './megaCmd.js';
 import { parseStorageFromDfText } from './megaDfParser.js';
 import { loginWithSessionCache } from './megaSessionHelper.js';
@@ -30,7 +30,6 @@ import { log } from './logger.js';
 // ─── Configuración ───────────────────────────────────────────────
 const DEFAULT_LOGIN_TIMEOUT_MS  = Number(process.env.MEGA_LOGIN_TIMEOUT_MS)  || 60_000;
 const DEFAULT_LOGOUT_TIMEOUT_MS = Number(process.env.MEGA_LOGOUT_TIMEOUT_MS) || 15_000;
-const DEFAULT_FREE_QUOTA_MB     = Number(process.env.MEGA_FREE_QUOTA_MB)     || 20_480;
 const RESET_WAIT_MS             = 5_000; // Espera después de matar mega-cmd-server
 
 // ─── Helpers internos ────────────────────────────────────────────
@@ -41,7 +40,7 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
  * Si hay subidas, NO debemos resetear mega-cmd ni hacer logout agresivo.
  */
 function uploadsAreActive() {
-  try { return fs.existsSync(path.resolve('uploads', 'uploads-active.lock')); } catch { return false; }
+  return hasRecentUploads();
 }
 
 // ─── megaLogoutSafe ──────────────────────────────────────────────
@@ -140,10 +139,8 @@ export async function refreshStorageMetrics(prisma, accountId, ctx = '') {
     }
   }
 
-  // Defaults
-  if (!storageTotalMB || storageTotalMB <= 0) storageTotalMB = DEFAULT_FREE_QUOTA_MB;
-  // Preserve the reported quota even when usage exceeds it.
-  if (!storageUsedMB && !storageTotalMB) return null;
+  if (!(storageTotalMB > 0)) return null;
+  await assertMegaAccount(prisma, runCmd, id);
 
   try {
     const updated = await prisma.megaAccount.update({

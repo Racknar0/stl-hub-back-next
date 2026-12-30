@@ -1,3 +1,4 @@
+import { assertMegaAccount } from './megaIntegrity.js';
 import { encryptJson } from './cryptoUtils.js';
 import { log } from './logger.js';
 
@@ -35,6 +36,7 @@ export async function loginWithSessionCache(prisma, runCmd, accountId, payload, 
       }
 
       await runCmd(loginCmd, [payload.session], { quiet: true, timeoutMs: timeoutLogin });
+      await assertMegaAccount(prisma, runCmd, accountId);
       log.info(`[MEGA-SESSION-CACHE][TICKET][OK] Login exitoso con TICKET para accId=${accountId}`);
       return { success: true, method: 'session' };
     } catch (e) {
@@ -57,6 +59,7 @@ export async function loginWithSessionCache(prisma, runCmd, accountId, payload, 
     }
 
     await runCmd(loginCmd, [payload.username, payload.password], { quiet: true, timeoutMs: timeoutLogin });
+    await assertMegaAccount(prisma, runCmd, accountId);
     log.info(`[MEGA-SESSION-CACHE][PASSWORD][OK] Login exitoso con CONTRASEÑA para accId=${accountId}`);
 
     // 3. Capturar el nuevo ticket de sesión generado por MEGA

@@ -204,7 +204,7 @@ export async function runValidateLastMeAccount() {
   } finally {
     // Evitar mega-logout si no podemos asegurar proxy (no se permite IP directa)
     try {
-      await megaLogoutSafe('validate:last cleanup');
+      await withMegaLock(() => megaLogoutSafe('validate:last cleanup'), 'VALIDATE-CLEANUP');
     } catch {}
     try { await prisma.$disconnect(); } catch {}
   log.info(`[VALIDAR][FIN] duracionMs=${Date.now()-tStart}`);

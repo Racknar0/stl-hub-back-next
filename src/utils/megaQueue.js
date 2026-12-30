@@ -1,5 +1,7 @@
 // Cola serial para operaciones MEGAcmd
-import { spawn } from 'child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { withMegaHost, ownsMegaHost } from './megaHostLock.js';
 
 const VERBOSE_MEGA = /^(1|true|yes)$/i.test(String(process.env.MEGA_VERBOSE || ''));
 const AUTO_LOGOUT_DELAY_MS = Number(process.env.MEGA_AUTO_LOGOUT_DELAY_MS) || 45000;
@@ -12,6 +14,7 @@ let current = null; // { label, startedAt, id }
 let lockRunSeq = 0;
 
 export function withMegaLock(fn, label = 'MEGA') {
+  if (ownsMegaHost()) return Promise.resolve().then(fn);
   const waitId = ++lockRunSeq;
   let started = false;
   // Si tarda en entrar, es que alguien mantiene el lock (posible mega-login colgado, proxy malo, prompt interactivo)
@@ -30,7 +33,8 @@ export function withMegaLock(fn, label = 'MEGA') {
 
   if (VERBOSE_MEGA) console.log(`[MEGA-LOCK] ACQUIRE (${active}) -> ${label}`);
     try {
-      const res = await fn();
+      cancelPendingAutoLogout();
+      const res = await withMegaHost(fn);
       return res;
     } finally {
   active = Math.max(0, active - 1);
@@ -43,19 +47,12 @@ export function withMegaLock(fn, label = 'MEGA') {
         pendingLogoutTimer = setTimeout(() => {
           pendingLogoutTimer = null;
           if (active === 0) {
-            console.log('[MEGA-AUTO-LOGOUT] Logging out...');
-            try {
-              const child = spawn('mega-logout', [], { shell: true });
-              if (VERBOSE_MEGA) {
-                child.stdout.on('data', d => console.log('[MEGA-AUTO-LOGOUT]', d.toString().trim()));
-                child.stderr.on('data', d => console.log('[MEGA-AUTO-LOGOUT]', d.toString().trim()));
-              } else {
-                child.stdout.on('data', () => {});
-                child.stderr.on('data', () => {});
-              }
-            } catch (e) { if (VERBOSE_MEGA) console.warn('[MEGA-AUTO-LOGOUT] warn:', e.message); }
+            withMegaHost(async () => {
+              if (!active) await promisify(execFile)('mega-logout', ['--keep-session'], { timeout: 15000 });
+            }, { wait: false }).catch(() => console.warn('[MEGA-AUTO-LOGOUT] No se pudo cerrar la sesión'));
           }
         }, AUTO_LOGOUT_DELAY_MS);
+        pendingLogoutTimer.unref();
       }
     }
   };
