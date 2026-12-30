@@ -7,6 +7,7 @@ import { mediaIdentity, knownFiles, isSameMedia, hashFile, registerDownload, agg
 import { collectHistory, importHistory } from '../src/services/telegramHistoryImport.js';
 import { loadPartState, savePartState } from '../src/utils/telegramPartState.js';
 import { indexHistoricalFiles } from '../src/services/telegramHistoryIndex.js';
+import { downloadToPart } from '../src/services/telegramFileHistory.service.js';
 
 const message = (channelId = '123', id = 77, media = '90071992547409935') => ({
     peerId: { channelId }, id, media: { document: { id: media, size: 3n, attributes: [{ fileName: 'model.zip' }] } },
@@ -31,6 +32,21 @@ test('un histórico sin ID de adjunto exige mismo canal, nombre, tamaño y que n
     assert.equal(isSameMedia(legacy, { ...key, channelName: 'unrelated' }, message()), false);
     assert.equal(isSameMedia(legacy, key, { ...message(), editDate: 101 }), false);
     assert.equal(isSameMedia({ ...legacy, originalName: 'other.zip' }, key, message()), false);
+    const spaced = message();
+    spaced.media.document.attributes[0].fileName = 'my  model.zip';
+    assert.ok(isSameMedia({ ...legacy, originalName: 'my model.zip' }, key, spaced));
+});
+
+test('una foto pequeña llega completa antes de calcular la huella', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-photo-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const file = path.join(root, 'photo.part');
+    const client = { async downloadMedia(msg, { outputFile }) {
+        await outputFile.write(Buffer.from('a'));
+        await outputFile.write(Buffer.from('bc'));
+    } };
+    await downloadToPart(client, {}, file);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'abc');
 });
 
 test('otra ID con el mismo contenido indica copia sin borrar la segunda fuente', async t => {

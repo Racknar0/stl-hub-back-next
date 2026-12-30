@@ -5,6 +5,29 @@ export function channelAlias(name) {
     return String(name).trim().replace(/^@/, '').toLowerCase();
 }
 
+// Mismo formato de nombre que utilizaba el descargador antes del historial.
+export function telegramFileName(value, fallback = 'archivo') {
+    return String(value ?? '').trim().replace(/[<>:"/\\|?*\u0000-\u001F]/g, '_')
+        .replace(/\s+/g, ' ').trim().replace(/[. ]+$/g, '') || fallback;
+}
+
+// GramJS cierra su WriteStream sin esperar el último bloque. Esperar cada escritura
+// evita validar una foto de cero bytes o calcular la huella antes del cierre.
+export async function downloadToPart(client, msg, tempPath, progressCallback) {
+    let file;
+    const outputFile = {
+        async write(chunk) {
+            file ??= await fs.promises.open(tempPath, 'wx');
+            await file.writeFile(chunk);
+        },
+    };
+    try {
+        await client.downloadMedia(msg, { outputFile, progressCallback });
+    } finally {
+        await file?.close();
+    }
+}
+
 export function mediaIdentity(channelName, msg) {
     const peer = msg.peerId;
     const channelKey = peer?.channelId ? 'channel:' + peer.channelId
@@ -26,11 +49,11 @@ export function isSameMedia(row, identity, msg) {
     if (Number(msg.editDate || msg.date || 0) * 1000 > +row.observedAt) return false;
     if (!size) return !!msg.media?.photo && row.originalName === 'foto_' + msg.id + '.jpg';
     const original = msg.media.document.attributes?.find(a => a.fileName)?.fileName || 'archivo_' + msg.id + '.dat';
-    return row.originalName === original;
+    return row.originalName === telegramFileName(original);
 }
 
 // Lectura por páginas tanto para el cálculo de espacio como para las descargas y sus reanudaciones.
-export async function knownFiles(db, channel, messages) {
+export async function knownFiles(db, channel, messages, jobId = null) {
     const found = new Map();
     for (let start = 0; start < messages.length; start += 500) {
         const page = messages.slice(start, start + 500).filter(m => m.media?.document || m.media?.photo);
@@ -50,7 +73,8 @@ export async function knownFiles(db, channel, messages) {
         }
         for (const [j, msg] of page.entries()) {
             const options = byMessage.get(msg.id) || [];
-            const match = options.find(r => isSameMedia(r, keys[j], msg));
+            const matches = options.filter(r => isSameMedia(r, keys[j], msg));
+            const match = (jobId && (matches.find(r => r.jobId === jobId) || matches.find(r => r.lastSkipJob === jobId))) || matches[0];
             if (match) found.set(msg.id, match);
         }
     }

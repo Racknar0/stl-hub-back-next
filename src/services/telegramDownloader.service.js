@@ -8,7 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import { PrismaClient } from '@prisma/client';
 import { bytesFromDone, clearPartState, loadPartState, savePartState } from '../utils/telegramPartState.js';
-import { adoptExisting, hashFile, knownFiles, markSkipped, mediaIdentity, registerDownload } from './telegramFileHistory.service.js';
+import { adoptExisting, downloadToPart, hashFile, knownFiles, markSkipped, mediaIdentity, registerDownload, telegramFileName } from './telegramFileHistory.service.js';
 
 const prisma = new PrismaClient();
 
@@ -699,16 +699,6 @@ class TelegramDownloaderService {
         }
     }
 
-    sanitizeFileName(fileName, fallbackName = 'archivo', maxLength = 180) {
-        let name = String(fileName ?? '').trim();
-        if (!name) name = fallbackName;
-        name = name.replace(/[<>:"/\\|?*\u0000-\u001F]/g, '_');
-        name = name.replace(/\s+/g, ' ').trim();
-        name = name.replace(/[. ]+$/g, '');
-        if (!name) name = fallbackName;
-        return name;
-    }
-
     isFileReferenceExpiredError(err) {
         const msg = String(err?.message || '');
         const errorMessage = String(err?.errorMessage || '');
@@ -1045,7 +1035,7 @@ class TelegramDownloaderService {
             let totalSizeBytes = 0;
             const downloadList = [];
 
-            const history = await knownFiles(prisma, channelName, messages);
+            const history = await knownFiles(prisma, channelName, messages, this.currentJobId);
             const skipped = [];
             for (const msg of messages) {
                 if (msg.media?.document || msg.media?.photo) {
@@ -1095,7 +1085,7 @@ class TelegramDownloaderService {
                 const item = downloadList[idx];
                 const identity = mediaIdentity(channelName, item.msg);
                 const sourceKey = identity.channelKey + '/' + identity.mediaKey;
-                const safeName = this.sanitizeFileName(item.originalName);
+                const safeName = telegramFileName(item.originalName);
                 const channelTag = String(channelName || 'unknown')
                     .replace(/^[@-]+/, '')
                     .replace(/[^a-zA-Z0-9]/g, '')
@@ -1195,7 +1185,7 @@ class TelegramDownloaderService {
                     // Archivos pequeños o sin ubicación directa: no se puede retomar, se descargan de cero.
                     try { fs.unlinkSync(tempPath); } catch {}
                     clearPartState(tempPath);
-                    return this.client.downloadMedia(msgToDownload, { outputFile: tempPath, progressCallback });
+                    return downloadToPart(this.client, msgToDownload, tempPath, progressCallback);
                 };
 
                 const downloadWithStallDetector = async (msgToDownload) => {
