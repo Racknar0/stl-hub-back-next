@@ -57,6 +57,19 @@ test('commerce: las aperturas requieren modelo y el acceso correcto se registra 
     [['download_opened', 25, 'premium'], ['login_completed', null, 'google']])
 })
 
+test('commerce: la prueba de registro exige invitado, variante conocida, ficha y recorrido', async () => {
+  const { rows, post } = setup()
+  const exposure = { ...view, eventName: 'guest_registration_view', surface: 'detail', reason: 'guest_a_v1', journeyId: 'journey_01' }
+  const events = [
+    exposure, { ...exposure, reason: 'guest_b_v1' }, { ...exposure, reason: 'google' },
+    { ...exposure, journeyId: null }, { ...exposure, assetId: null }, { ...exposure, surface: 'home' },
+    { ...view, reason: 'guest_b_v1' },
+  ].map((item, i) => ({ ...item, eventId: 'event_test_' + i }))
+  assert.equal((await post(events)).inserted, 3)
+  assert.deepEqual([...rows.values()].map(row => row.reason), ['guest_a_v1', 'guest_b_v1', null])
+  assert.equal((await post(events)).inserted, 0)
+})
+
 test('commerce: deduplica entre lotes, conserva contexto por evento y excluye datos arbitrarios', async () => {
   const { rows, post } = setup()
   const first = { ...view, intentAssetId: null, email: 'private', userId: 200, reason: 'private' }
@@ -104,6 +117,8 @@ test('commerce: solo usa la identidad del token firmado y descarta administrador
   const auth = roleId => ({ authorization: 'Bearer ' + jwt.sign({ roleId, id: 11 }, process.env.JWT_SECRET) })
   assert.equal((await post([view], auth(2))).inserted, 0)
   assert.equal((await post([view], auth(1))).inserted, 1)
+  assert.equal((await post([{ ...view, eventId: 'event_0002', eventName: 'guest_registration_view',
+    journeyId: 'journey_01', surface: 'detail', reason: 'guest_b_v1' }], auth(1))).inserted, 0)
   assert.equal(rows.get(view.eventId).userId, 11)
 })
 

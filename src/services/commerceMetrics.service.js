@@ -4,6 +4,7 @@ const MODEL_EVENTS = new Set([
   'model_impression', 'model_view', 'model_active_time', 'gallery_interaction',
   'related_model_click', 'search_result_click', 'model_click', 'download_click', 'download_opened',
   'login_required', 'premium_blocked', 'premium_offer_view', 'premium_offer_click', 'download_error',
+  'guest_registration_view',
 ])
 const FUNNEL_EVENTS = new Set([
   'pricing_view', 'plan_selected', 'registration_started', 'registration_completed', 'login_completed', 'checkout_started',
@@ -18,6 +19,7 @@ const REASONS = new Set([
   'suggestion', 'prev', 'next', 'category', 'tag', 'email', 'google', 'paypal', 'mercadopago',
 ])
 const PLANS = new Set(['1m', '3m', '6m', '12m'])
+const GUEST_VARIANTS = new Set(['guest_a_v1', 'guest_b_v1'])
 const opaqueId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(value) ? value : null
 const positiveInt = (value, max = 2147483647) => Number.isInteger(value) && value > 0 && value <= max ? value : null
 
@@ -44,6 +46,9 @@ export function buildCommerceRows(events, context, { domain, userId, now }) {
     const anonId = opaqueId(eventContext(item, context, 'anonId'))
     const sessionId = opaqueId(eventContext(item, context, 'sessionId'))
     if (!anonId || !sessionId) continue
+    const journeyId = opaqueId(eventContext(item, context, 'journeyId'))
+    const guestView = eventName === 'guest_registration_view'
+    if (guestView && (userId || !journeyId || item.surface !== 'detail' || !GUEST_VARIANTS.has(item.reason))) continue
     const durationMs = eventName === 'model_active_time' ? positiveInt(item.durationMs, 86400000) : null
     if (eventName === 'model_active_time' && !durationMs) continue
     const planId = PLANS.has(item.planId) ? item.planId : null
@@ -52,12 +57,12 @@ export function buildCommerceRows(events, context, { domain, userId, now }) {
       && item.amount > 0 && item.amount <= 100000000
     rows.set(eventId, {
       eventId, eventName, domain, userId, anonId, sessionId, assetId,
-      journeyId: opaqueId(eventContext(item, context, 'journeyId')),
+      journeyId,
       originAssetId: positiveInt(eventContext(item, context, 'originAssetId')),
       intentAssetId: positiveInt(eventContext(item, context, 'intentAssetId')),
       reelId: positiveInt(eventContext(item, context, 'reelId')),
       surface: SURFACES.has(item.surface) ? item.surface : null,
-      reason: REASONS.has(item.reason) ? item.reason : null,
+      reason: guestView || REASONS.has(item.reason) ? item.reason : null,
       position: positiveInt(item.position, 1000000),
       durationMs, planId,
       amount: isPrice ? Math.round(item.amount * 100) / 100 : null,

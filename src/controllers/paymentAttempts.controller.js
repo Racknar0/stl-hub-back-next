@@ -8,8 +8,8 @@ import {
   createPaymentAttempt,
   effectiveAttemptStatus,
   findOwnedAttempt,
-  updateAttempt,
 } from '../utils/paymentAttempts.js';
+import { linkPayPalRecovery, validRecoverySignal } from '../services/paypalRecovery.service.js';
 
 const prisma = new PrismaClient();
 
@@ -24,6 +24,8 @@ const CLIENT_EVENTS = {
   paypal_approved: null,
   paypal_cancelled: 'CANCELLED',
   paypal_error: 'ERROR',
+  paypal_recovery_view: null,
+  paypal_recovery_check: null,
   returned: 'RETURNED',
 };
 
@@ -56,6 +58,7 @@ export async function startPaymentAttempt(req, res) {
     if (!attempt) return res.status(200).json({ ok: false });
 
     await addAttemptEvent(prisma, attempt.id, { type: 'method_selected', source: 'client', status: 'STARTED', detail: provider });
+    await linkPayPalRecovery(prisma, attempt, req.body?.recoveryFromAttemptId);
     return res.status(201).json({ ok: true, attemptId: attempt.id });
   } catch (e) {
     console.error('startPaymentAttempt error', e);
@@ -76,24 +79,44 @@ export async function recordPaymentAttemptEvent(req, res) {
     const attempt = await findOwnedAttempt(prisma, { attemptId: req.params.id, userId });
     if (!attempt || Number(attempt.userId) !== userId) return res.status(200).json({ ok: false, error: 'not-found' });
 
+    const recovery = type === 'paypal_recovery_view' || type === 'paypal_recovery_check';
+    if (recovery && !validRecoverySignal(attempt.provider, type, req.body?.detail)) {
+      return res.status(200).json({ ok: false, error: 'invalid-recovery-event' });
+    }
     const count = await prisma.paymentAttemptEvent.count({ where: { attemptId: attempt.id, source: 'client' } });
     if (count >= MAX_CLIENT_EVENTS_PER_ATTEMPT) return res.status(200).json({ ok: true, ignored: true });
 
     const detail = req.body?.detail != null ? String(req.body.detail).slice(0, 255) : null;
-    const data = sanitizeData(req.body?.data);
+    const data = recovery ? null : sanitizeData(req.body?.data);
     const nextStatus = CLIENT_EVENTS[type];
 
     await addAttemptEvent(prisma, attempt.id, { type, source: 'client', status: nextStatus, detail, data });
 
-    const fields = {};
-    if (type === 'returned' && !attempt.returnedAt) fields.returnedAt = new Date();
-    if (type === 'paypal_error' && detail) fields.lastError = detail;
-    await updateAttempt(prisma, attempt, { status: nextStatus, ...fields });
+    if (nextStatus) await applyClientStatus(prisma, attempt, nextStatus, detail);
 
     return res.status(201).json({ ok: true });
   } catch (e) {
     console.error('recordPaymentAttemptEvent error', e);
     return res.status(200).json({ ok: false });
+  }
+}
+
+// Un callback de la pasarela puede haber resuelto la orden mientras se guardaba
+// el evento del navegador. Validar el avance de estado en la propia escritura.
+export async function applyClientStatus(db, attempt, status, detail) {
+  const previous = ['STARTED', 'CHECKOUT_CREATED'];
+  if (status !== 'REDIRECTED') previous.push('REDIRECTED');
+  if (status === 'CANCELLED' || status === 'ERROR') previous.push('RETURNED');
+  const data = { status };
+  if (status === 'ERROR' && detail) data.lastError = detail;
+  if (status === 'RETURNED' && !attempt.returnedAt) data.returnedAt = new Date();
+  const result = await db.paymentAttempt.updateMany({
+    where: { id: attempt.id, status: { in: previous } }, data,
+  });
+  if (!result.count && data.returnedAt) {
+    await db.paymentAttempt.updateMany({
+      where: { id: attempt.id, returnedAt: null }, data: { returnedAt: data.returnedAt },
+    });
   }
 }
 

@@ -3,11 +3,15 @@ import { commerceRange, commerceQueryRange } from '../utils/commerceRange.js'
 import { getOverview } from '../services/commerceOverview.service.js'
 import { getCatalog } from '../services/commerceCatalog.service.js'
 import { getAudience } from '../services/commerceAudience.service.js'
+import { guestRegistrationExperiment } from '../services/guestRegistrationExperiment.service.js'
+import { paypalRecoveryReport } from '../services/paypalRecovery.service.js'
 
 const defaultReports = new Map([
   ['overview', getOverview], ['funnel', getOverview], ['profit', getOverview],
   ['models', getCatalog], ['demand', getCatalog],
   ['reels', getAudience], ['buyers', getAudience],
+  ['guest-registration', guestRegistrationExperiment],
+  ['paypal-recovery', paypalRecoveryReport],
 ])
 
 export function createCommerceReport(prisma, { reports = defaultReports, clock = () => new Date() } = {}) {
