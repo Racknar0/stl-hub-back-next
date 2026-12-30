@@ -1235,6 +1235,13 @@ class TelegramDownloaderService {
                             }
                             fs.unlinkSync(tempPath);
                             completedBytes += size;
+                            // Solo cuentan reinicios consecutivos sin completar ningún archivo.
+                            if (jobId && this.filesDoneThisRun === 0) {
+                                await prisma.telegramDownloadJob.updateMany({
+                                    where: { id: jobId, status: 'RUNNING', resumeCount: { gt: 0 } },
+                                    data: { resumeCount: 0 },
+                                });
+                            }
                             if (!force) await this.saveLastDownload(channelName, item.msg.id, finalFileName);
                             this.filesDoneThisRun++;
                             this.emitProgress({ type: 'file_done', fileName: finalFileName, duplicateOf: row.duplicateOf });

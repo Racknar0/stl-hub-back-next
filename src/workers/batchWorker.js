@@ -36,7 +36,7 @@ import {
 import { inspectBatchQrImage, blurBatchQrImage } from '../services/batchQrDetector.service.js'
 import { inspectBatchPhotoImage } from '../services/batchPhotoOcr.service.js'
 import { coverFirst, riskFor } from '../services/batchPhotoPolicy.js'
-import { telegramFolderFromPhotos } from '../services/batchSourceFolder.js'
+import { isAppleDouble, telegramFolderFromPhotos } from '../services/batchSourceFolder.js'
 import { batchTransition } from '../services/telegramFileHistory.service.js'
 import { batchQrReviewRequired, getValidatedBatchQrReview, queueBatchQrReview } from '../services/batchQrReview.service.js'
 import qdrantMultimodalService from '../services/qdrantMultimodal.service.js'
@@ -833,7 +833,7 @@ async function resolveTagConnectIds(rawTags) {
 // ──────────────────── EXTRACT + RECOMPRESS ────────────────────
 
 async function extractInnerArchives(folderPath) {
-  const archives = getAllFiles(folderPath).filter(f => ARCHIVE_EXTS.includes(path.extname(f).toLowerCase()))
+  const archives = getAllFiles(folderPath).filter(f => ARCHIVE_EXTS.includes(path.extname(f).toLowerCase()) && !isAppleDouble(f))
   for (const arc of archives) {
     try {
       const extraction = await extractArchiveWithFallback(arc, path.dirname(arc))
@@ -898,7 +898,7 @@ class BatchQrReviewRequired extends Error {
 }
 
 async function extractImages(folderPath, slug, item, qrReview) {
-  const allImages = getAllFiles(folderPath).filter(f => IMAGE_EXTS.includes(path.extname(f).toLowerCase()))
+  const allImages = getAllFiles(folderPath).filter(f => IMAGE_EXTS.includes(path.extname(f).toLowerCase()) && !isAppleDouble(f))
   const saved = []
   if (!allImages.length) return saved
 

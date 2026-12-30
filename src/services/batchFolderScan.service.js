@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { normalizeBatchImagePath } from './batchQrReview.service.js';
+import { isAppleDouble } from './batchSourceFolder.js';
 
 export function collectFolderStats(dirPath, uploadsDir) {
   const images = [];
@@ -25,7 +26,7 @@ export function collectFolderStats(dirPath, uploadsDir) {
       fileCount += 1;
       try {
         totalBytes += fs.statSync(abs).size;
-        if (/\.(jpe?g|png|webp|gif)$/i.test(entry.name)) {
+        if (/\.(jpe?g|png|webp|gif)$/i.test(entry.name) && !isAppleDouble(abs)) {
           images.push(path.relative(uploadsDir, abs).replace(/\\/g, '/'));
         }
       } catch {}

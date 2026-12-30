@@ -1,6 +1,22 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+// Los ZIP de macOS pueden traer metadatos ._foto.jpg y ._pieza.zip junto al archivo real.
+// Solo excluir la cabecera binaria AppleDouble. Una foto real sigue pasando por QR y texto.
+export function isAppleDouble(file) {
+  if (!path.basename(file).startsWith('._')) return false
+  let fd
+  try {
+    fd = fs.openSync(file, 'r')
+    const header = Buffer.alloc(4)
+    return fs.readSync(fd, header, 0, 4, 0) === 4 && header.readUInt32BE(0) === 0x00051607
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd)
+  }
+}
+
 // MySQL puede reutilizar el nombre de un lote anterior con distinta capitalización.
 // Solo recuperar una carpeta raíz de Telegram que identifiquen todas las fotos.
 export function telegramFolderFromPhotos(root, batchName, item) {
