@@ -156,6 +156,7 @@ export const searchByImageHandler = async (req, res) => {
         tagsEs: (db.tags || []).map(t => t.name).filter(Boolean),
         tagsEn: (db.tags || []).map(t => t.nameEn || t.name).filter(Boolean),
         isPremium: Boolean(db.isPremium),
+        downloads: db.downloads,
         createdAt: db.createdAt,
         archiveSizeB: typeof db.archiveSizeB === 'bigint' ? db.archiveSizeB.toString() : db.archiveSizeB,
         fileSizeB: typeof db.fileSizeB === 'bigint' ? db.fileSizeB.toString() : db.fileSizeB,

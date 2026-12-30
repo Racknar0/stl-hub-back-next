@@ -1,5 +1,6 @@
 import { aiClient, available } from '../services/aiProvider.service.js';
 import { assetSizeFilter } from '../utils/assetSizeFilter.js';
+import { compareDownloads, semanticSearchLimit, textSearchMatches } from '../utils/searchOrder.js';
 import { getCommerceContext } from '../utils/commerce.js';
 import { PrismaClient } from '@prisma/client';
 import { transporter } from './nodeMailerController.js';
@@ -2704,12 +2705,6 @@ export const searchAssets = async (req, res) => {
       });
     }
 
-    // Para búsquedas con q: no añadimos una sola condición OR aquí.
-    // En su lugar haremos 3 consultas separadas (títulos -> tags -> categorías)
-    // y las concatenaremos en ese orden, eliminando duplicados, para garantizar
-    // que los resultados aparezcan primero por nombre, luego por tags y al final
-    // por categorías. Si qLower no existe mantendremos la paginación normal.
-
     if (andArr.length) where.AND = [...(where.AND || []), ...andArr];
 
     // --- SELECT mínimo necesario + relaciones ---
@@ -2746,8 +2741,9 @@ export const searchAssets = async (req, res) => {
     };
 
     // --- ORDEN ---
+    const byDownloads = String(order || '').toLowerCase() === 'downloads';
     const orderBy = [];
-    if (String(order || '').toLowerCase() === 'downloads') {
+    if (byDownloads) {
       orderBy.push({ downloads: 'desc' });
     } else {
       orderBy.push({ createdAt: 'desc' });
@@ -2757,11 +2753,7 @@ export const searchAssets = async (req, res) => {
         // --- Búsqueda IA semántica (Qdrant) ---
         if (isAiSearch && qLower) {
             const AI_MEM_LIMIT = 1500;
-            const AI_MIN_RESULTS = 200;
-            const aiLimit = Math.min(
-                AI_MEM_LIMIT,
-                Math.max(AI_MIN_RESULTS, (page + 1) * size * 3)
-            );
+            const aiLimit = semanticSearchLimit(page, size, AI_MEM_LIMIT, byDownloads);
 
             const aiResults = await qdrantMultimodalService.searchByImage(null, null, qStr, aiLimit);
             const aiIdsOrdered = [];
@@ -2790,16 +2782,17 @@ export const searchAssets = async (req, res) => {
             });
 
             const aiById = new Map(aiItemsDb.map((it) => [Number(it.id), it]));
-            const orderedBySimilarity = [];
+            const ordered = [];
             for (const id of aiIdsOrdered) {
                 const row = aiById.get(id);
-                if (row) orderedBySimilarity.push(row);
+                if (row) ordered.push(row);
             }
 
-            const total = orderedBySimilarity.length;
+            if (byDownloads) ordered.sort(compareDownloads);
+            const total = ordered.length;
             const start = page * size;
             const end = start + size;
-            const out = start < total ? orderedBySimilarity.slice(start, end) : [];
+            const out = start < total ? ordered.slice(start, end) : [];
             const hasMore = end < total;
 
             const items = out.map((it) => {
@@ -2898,12 +2891,6 @@ export const searchAssets = async (req, res) => {
 
             return res.json({ items: itemsWithFreebie, total, page, pageSize: size, hasMore });
         }
-
-        // Rama para qLower: realizar 3 consultas separadas y concatenar
-        // 1) coincidencias por título/archiveName
-        // 2) coincidencias por tags
-        // 3) coincidencias por categories
-        // Además calculamos `total` con un count que engloba las 3 condiciones.
 
         // Tokenizar query en palabras individuales para matching flexible
         const qWords = qStr.split(/\s+/).filter((w) => w.length >= 2);
@@ -3009,50 +2996,11 @@ export const searchAssets = async (req, res) => {
                 ],
             };
 
-        // count total de coincidencias únicas (DB)
-        const matchAnyWhere = { ...where };
-        // asegurarnos de mantener AND existente
-        matchAnyWhere.AND = Array.isArray(matchAnyWhere.AND) ? [...matchAnyWhere.AND] : [];
-        matchAnyWhere.AND.push({ OR: [titleCond, tagsCond, catsCond, descCond] });
-
-        const total = await prisma.asset.count({ where: matchAnyWhere });
-
         // límite razonable en memoria (igual que antes)
         const MEM_LIMIT = 1000;
-
-        // Ejecutar 4 consultas separadas manteniendo orden por createdAt desc
-        const titleItems = await prisma.asset.findMany({ where: { ...where, AND: [...(where.AND || []), titleCond] }, orderBy, take: MEM_LIMIT, select });
-        const tagItems = await prisma.asset.findMany({ where: { ...where, AND: [...(where.AND || []), tagsCond] }, orderBy, take: MEM_LIMIT, select });
-        const catItems = await prisma.asset.findMany({ where: { ...where, AND: [...(where.AND || []), catsCond] }, orderBy, take: MEM_LIMIT, select });
-        const descItems = await prisma.asset.findMany({ where: { ...where, AND: [...(where.AND || []), descCond] }, orderBy, take: MEM_LIMIT, select });
-
-        // Concatenar en el orden deseado y eliminar duplicados
-        const seen = new Set();
-        const combined = [];
-        for (const it of titleItems) {
-            if (!seen.has(it.id)) {
-                seen.add(it.id);
-                combined.push(it);
-            }
-        }
-        for (const it of tagItems) {
-            if (!seen.has(it.id)) {
-                seen.add(it.id);
-                combined.push(it);
-            }
-        }
-        for (const it of catItems) {
-            if (!seen.has(it.id)) {
-                seen.add(it.id);
-                combined.push(it);
-            }
-        }
-        for (const it of descItems) {
-            if (!seen.has(it.id)) {
-                seen.add(it.id);
-                combined.push(it);
-            }
-        }
+        const { combined, total } = await textSearchMatches(prisma.asset, {
+            where, conditions: [titleCond, tagsCond, catsCond, descCond], byDownloads, orderBy, take: MEM_LIMIT, select,
+        });
 
         // Paginación en memoria sobre la lista combinada
         const start = page * size;
@@ -3061,7 +3009,7 @@ export const searchAssets = async (req, res) => {
 
         // --- AI FALLBACK: si la búsqueda normal devuelve muy pocos resultados ---
         const AI_FALLBACK_THRESHOLD = 3;
-        if (combined.length < AI_FALLBACK_THRESHOLD && qLower && page === 0) {
+        if (combined.length < AI_FALLBACK_THRESHOLD && qLower && (page === 0 || byDownloads)) {
             try {
                 const FB_LIMIT = 300;
                 const aiResults = await qdrantMultimodalService.searchByImage(null, null, qStr, FB_LIMIT);
@@ -3086,11 +3034,12 @@ export const searchAssets = async (req, res) => {
                         if (row) aiFallbackItems.push(row);
                     }
 
-                    // Prepend original results, then AI results
+                    // Al ordenar, la lista complementada debe ser la misma en cada página.
                     const merged = [...combined, ...aiFallbackItems];
+                    if (byDownloads) merged.sort(compareDownloads);
                     const mergedTotal = merged.length;
-                    const mergedOut = merged.slice(0, size);
-                    const mergedHasMore = size < mergedTotal;
+                    const mergedOut = merged.slice(start, end);
+                    const mergedHasMore = end < mergedTotal;
 
                     const items = mergedOut.map((it) => {
                         const tagsEs = Array.isArray(it.tags) ? it.tags.map((t) => t.slug) : [];
