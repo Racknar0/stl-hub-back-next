@@ -119,7 +119,7 @@ test('Los widgets rechazan rangos incompletos, imposibles o futuros antes de con
 
 test('Las etiquetas de las gráficas no amplían las fechas de consulta al lunes o al día 1', () => {
   const now = new Date('2027-01-01T05:00:01Z')
-  for (const [days, expected] of [[1, 'hour'], [2, 'day'], [20, 'day'], [21, 'week'], [100, 'week'], [101, 'month']]) {
+  for (const [days, expected] of [[1, 'hour'], [2, 'day'], [20, 'day'], [21, 'day'], [30, 'day'], [31, 'day'], [32, 'week'], [100, 'week'], [101, 'month']]) {
     const start = new Date('2026-04-16T05:00:00Z')
     const end = new Date(+start + days * 86400000 - 1)
     const to = new Date(+end - 5 * 3600000).toISOString().slice(0, 10)

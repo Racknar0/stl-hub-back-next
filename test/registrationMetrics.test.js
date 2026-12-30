@@ -78,10 +78,11 @@ test('one aggregate supplies both legacy registrations and zero-filled daily sou
   assert.ok(!JSON.stringify(res.body).includes('hasClick'));
 });
 
-test('hour, week and month keep their legacy buckets while sources stay daily', async () => {
+test('hour, day, week and month respect the chart range while sources stay daily', async () => {
   for (const [query, row, granularity, bucket] of [
     [{ from: '2026-11-03', to: '2026-11-03' }, '2026-11-03 10:00:00', 'hour', '2026-11-03 10:00'],
-    [{ from: '2026-11-03', to: '2026-11-29' }, '2026-11-08 10:00:00', 'week', '2026-11-02'],
+    [{ from: '2026-11-03', to: '2026-11-29' }, '2026-11-08 10:00:00', 'day', '2026-11-08'],
+    [{ from: '2026-10-29', to: '2026-11-29' }, '2026-11-08 10:00:00', 'week', '2026-11-02'],
     [{ from: '2026-03-12', to: '2026-11-03' }, '2026-05-04 10:00:00', 'month', '2026-05-01'],
   ]) {
     const db = mockDatabase([{ registrationHour: row, cnt: 2, utmSource: 'telegram' }]);
@@ -101,9 +102,24 @@ test('default covers 30 calendar days through now with no extra days from the fi
   await createRegistrationTimeseriesHandler(db, { now: () => new Date('2026-11-14T12:00:00Z') })({ query: {} }, res);
   assert.equal(db.calls[0][1].toISOString(), '2026-10-16T05:00:00.000Z');
   assert.equal(db.calls[0][2].toISOString(), '2026-11-14T12:00:00.000Z');
-  assert.equal(res.body.granularity, 'week'); assert.deepEqual(res.body.series, []);
+  assert.equal(res.body.granularity, 'day'); assert.deepEqual(res.body.series, []);
   assert.equal(res.body.sourceSeries.length, 30);
   assert.ok(res.body.sourceSeries.every(row => row.total === 0)); assertTotals(res.body);
+});
+
+test('1M separates consecutive days of the same week and keeps zero days and totals', async () => {
+  const db = mockDatabase([
+    { registrationHour: '2026-11-02 09:00:00', cnt: 3n, utmSource: 'google' },
+    { registrationHour: '2026-11-03 09:00:00', cnt: 2n, utmSource: 'telegram' },
+  ]);
+  const res = response();
+  await createRegistrationTimeseriesHandler(db, { now })({ query: { from: '2026-11-01', to: '2026-11-30' } }, res);
+  assert.equal(res.body.granularity, 'day');
+  assert.deepEqual(res.body.series, [{ date: '2026-11-02', count: 3 }, { date: '2026-11-03', count: 2 }]);
+  assert.equal(res.body.sourceSeries.length, 30);
+  assert.deepEqual(res.body.sourceSeries.slice(0, 4).map(row => row.total), [0, 3, 2, 0]);
+  assert.equal(res.body.total, 5);
+  assertTotals(res.body);
 });
 
 test('invalid dates and database errors return controlled responses', async t => {

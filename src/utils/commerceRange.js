@@ -46,6 +46,7 @@ export function buildDateRangeUtc5(fromRaw, toRaw, defaultDays = 30, now = new D
   if (!Number.isFinite(first) || !Number.isFinite(last)) return { error: 'invalid-dates' }
   const days = (last - first) / DAY + 1
   if (days < 1 || days > 3660 || last > today || first < Date.UTC(1000, 0, 1, 5)) return { error: 'invalid-range' }
-  const granularity = days === 1 ? 'hour' : days <= 20 ? 'day' : days <= 100 ? 'week' : 'month'
+  // 1M cubre 30 días y un mes natural puede tener hasta 31.
+  const granularity = days === 1 ? 'hour' : days <= 31 ? 'day' : days <= 100 ? 'week' : 'month'
   return { fromDate: new Date(first), toDate: new Date(Math.min(last + DAY - 1, +now)), granularity }
 }
