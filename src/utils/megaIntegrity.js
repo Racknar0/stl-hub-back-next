@@ -1,4 +1,5 @@
 import { parseStorageFromDfText } from './megaDfParser.js';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export async function assertMegaAccount(prisma, runCmd, accountId) {
   const account = await prisma.megaAccount.findUnique({ where: { id: Number(accountId) }, select: { email: true } });
@@ -20,23 +21,90 @@ export function verifiedMetrics(text) {
   return stats;
 }
 
-// Una consulta fallida nunca prueba que falte un archivo.
-export async function listMegaFiles(runCmd, folder) {
-  try {
-    const { out, err } = await runCmd('mega-ls', [folder], { quiet: true, timeoutMs: 30000 });
-    if (err?.trim() || typeof out !== 'string' || /not logged in|access denied|cmd err/i.test(out)) {
-      throw new Error('MEGA_LS_UNCERTAIN');
-    }
-    // MEGAcmd imprime la ruta como cabecera incluso en directorios vacíos.
-    const lines = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-    const header = folder.replace(/\/+$/, '') || '/';
-    if (lines[0] === header + ':' || lines[0] === folder + ':') lines.shift();
-    return lines;
-  } catch (e) {
-    if (/not logged in|access denied|timeout|session|network|quota/i.test(e.message)) throw e;
-    if (/(?:remote )?(?:folder|path|directory) (?:not found|does not exist)|couldn.t find (?:the )?(?:remote )?(?:folder|path)|no such file or directory/i.test(e.message)) return [];
-    throw e;
+// MEGAcmd también imprime este aviso en stderr cuando el listado fue correcto.
+// Aceptar únicamente el cartel completo, sin texto adicional ni comandos ejecutados.
+const securityNotice = "Your account's security needs upgrading. Please execute: \"confirm --security\". " +
+  "This only needs to be done once. If you have seen this message for this account before, please exit MEGAcmd.";
+
+function isSecurityNotice(text) {
+  const rows = text.trim().split(/\r?\n/).map(s => s.trim());
+  if (!/^-{5,}$/.test(rows.shift()) || !/^-{5,}$/.test(rows.pop())) return false;
+  if (!rows.every(s => /^\|.*\|$/.test(s))) return false;
+  return rows.map(s => s.slice(1, -1).trim()).join(' ').replace(/\s+/g, ' ') === securityNotice;
+}
+
+const sessionError = /not logged in|session (?:invalid|expired)|invalid session|MEGA_SESSION_EXPIRED/i;
+const temporary = /timeout|timed out|network|temporarily unavailable|ECONNRESET|EAI_AGAIN|ETIMEDOUT|EAGAIN/i;
+
+export function auditFailure(error) {
+  const message = String(error.message || '');
+  if (sessionError.test(message)) return { code: 'SESSION_EXPIRED', status: 'EXPIRED' };
+  if (/MEGA_IDENTITY_MISMATCH|invalid credentials|incorrect password|account suspended|account blocked/i.test(message)) {
+    return { code: 'ACCOUNT_VERIFICATION_FAILED', status: 'ERROR' };
   }
+  if (temporary.test(message) || /NO_PROXY/.test(message)) return { code: 'CONNECTION_PENDING' };
+  return { code: message.match(/^MEGA_[A-Z_]+/)?.[0] || 'AUDIT_PENDING' };
+}
+
+// No interpretar un fallo del ejecutable, permisos o red como prueba de ausencia.
+export async function listMegaFiles(runCmd, folder, { onSecurityNotice, requireListing = false, retryMs = 750 } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const { out, err = '' } = await runCmd('mega-ls', [folder], {
+        quiet: true, timeoutMs: 30000, direct: true, rejectTruncated: true,
+      });
+      if (typeof out !== 'string' || typeof err !== 'string') throw new Error('MEGA_LS_UNCERTAIN');
+      if (sessionError.test(err) || sessionError.test(out)) throw new Error('MEGA_SESSION_EXPIRED');
+      if (err.trim() && (!isSecurityNotice(err) || !out.trim())) throw new Error('MEGA_LS_UNCERTAIN');
+      if (requireListing && !out.trim()) throw new Error('MEGA_LS_UNCERTAIN');
+      if (/access denied|cmd err|^\s*(?:error:|warning:|\[.*(?:err|warn).*?\])|quota exceeded|network error/im.test(out)) {
+        throw new Error('MEGA_LS_UNCERTAIN');
+      }
+      const lines = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const header = folder.replace(/\/+$/, '') || '/';
+      if (lines[0] === header + ':' || lines[0] === folder + ':') lines.shift();
+      if (lines.some(s => /[\\/]/.test(s.replace(/\/$/, '')) || s === '.' || s === '..')) throw new Error('MEGA_LS_UNCERTAIN');
+      if (err.trim()) onSecurityNotice?.();
+      return lines;
+    } catch (error) {
+      if (attempt || !temporary.test(error.message)) throw error;
+      await delay(retryMs);
+    }
+  }
+}
+
+// Una lectura incompleta no autoriza restauraciones. Confirmar las ausencias
+// y verificar la identidad antes y después de cada inventario.
+export async function readMegaInventory({ base, assets, list, verify, archiveName }) {
+  await verify();
+  const folders = async () => {
+    const lines = (await list(base)).map(n => n.replace(/\/$/, ''));
+    const names = new Set(lines);
+    if (assets.length && !names.size) throw new Error('MEGA_EMPTY_ROOT');
+    if (names.size !== lines.length) throw new Error('MEGA_DUPLICATE_FOLDER');
+    return names;
+  };
+  const initial = await folders();
+  const present = new Map();
+  const inspect = async asset => {
+    const name = await list(base.replace(/\/+$/, '') + '/' + asset.slug);
+    return selectArchive(name, archiveName(asset.archiveName));
+  };
+  for (const asset of assets) {
+    if (!initial.has(asset.slug)) continue;
+    const file = await inspect(asset);
+    if (file) present.set(asset.id, file);
+  }
+  if (present.size !== assets.length) {
+    await verify();
+    const confirmed = await folders();
+    if (confirmed.size !== initial.size || [...initial].some(n => !confirmed.has(n))) throw new Error('MEGA_LIST_CHANGED');
+    for (const asset of assets) {
+      if (!present.has(asset.id) && confirmed.has(asset.slug) && await inspect(asset)) throw new Error('MEGA_LIST_CHANGED');
+    }
+  }
+  await verify();
+  return present;
 }
 
 export function selectArchive(files, expected) {

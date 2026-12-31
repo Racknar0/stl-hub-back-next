@@ -68,6 +68,8 @@ export function attachAutoAcceptTerms(child, label = 'MEGA') {
  * @param {number}  [opts.timeoutMs=0] — Timeout en ms (0 = sin timeout)
  * @param {boolean} [opts.quiet=false] — Suprime logs en stdout/stderr
  * @param {number}  [opts.maxBytes] — Máximo de bytes a capturar (default: MAX_CMD_CAPTURE_BYTES)
+ * @param {boolean} [opts.direct=false] — Pasar los argumentos al ejecutable sin shell.
+ * @param {boolean} [opts.rejectTruncated=false] — Fallar si se recorta la salida de un inventario.
  * @param {string}  [opts.cwd] — Working directory
  * @param {boolean} [opts.autoAcceptTerms=true] — Si true, responde automáticamente a prompts de MEGA
  * @param {boolean} [opts.autoKeepSession=true] — Si true, inyecta --keep-session en mega-logout
@@ -79,6 +81,8 @@ export function runCmd(cmd, args = [], opts = {}) {
     quiet = false,
     maxBytes,
     cwd,
+    direct = false,
+    rejectTruncated = false,
     autoAcceptTerms = true,
     autoKeepSession = true,
   } = opts;
@@ -102,7 +106,7 @@ export function runCmd(cmd, args = [], opts = {}) {
   if (!isQuietCmd && verbose) log.verbose(`[MEGA-CMD] exec: ${printable}`);
 
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, finalArgs, { cwd, shell: true });
+    const child = spawn(cmd, finalArgs, { cwd, shell: !direct });
 
     // Auto-aceptar prompts interactivos de MEGA
     if (autoAcceptTerms && (cmd === 'mega-login' || cmd === 'mega-export' || cmd === 'mega-put')) {
@@ -180,6 +184,9 @@ export function runCmd(cmd, args = [], opts = {}) {
 
     // Proceso terminado
     child.on('close', (code) => {
+      if (rejectTruncated && (truncatedOut || truncatedErr)) {
+        return fail(new Error('MEGA_OUTPUT_TRUNCATED'));
+      }
       if (code === 0) {
         return ok({ out, err });
       }

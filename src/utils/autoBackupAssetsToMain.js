@@ -10,7 +10,8 @@ import { applyMegaProxy, getStickyProxyForAccount } from './megaProxy.js'
 import { runCmd } from './megaCmd.js'
 import { withMegaHost } from './megaHostLock.js'
 import { hasRecentUploads } from './uploadsActiveFlag.js'
-import { assertMegaAccount, listMegaFiles, selectArchive, verifiedMetrics } from './megaIntegrity.js'
+import { assertMegaAccount, listMegaFiles, readMegaInventory, verifiedMetrics, auditFailure } from './megaIntegrity.js'
+import { noteAuditFailure, completeInventory, reportBackup, reportRestore, escalateAuditFailures } from '../services/megaAuditIncidents.js'
 import { getArchiveFileName } from './megaCmd.js'
 import { megaGetWithStallRetry, megaPutWithStallRetry, applyProxyByIndexOrThrow } from './megaTransfer.js'
 import { megaLoginFull, megaLogoutSafe, resetMegaServerIfSafe } from './megaSession.js'
@@ -29,7 +30,8 @@ const UPLOADS_DIR = path.resolve('uploads')
 const TEMP_DIR = path.join(UPLOADS_DIR, 'tmp')
 if (!fs.existsSync(TEMP_DIR)) fs.mkdirSync(TEMP_DIR, { recursive:true })
 // Fallos recientes por grupo, para no reintentar siempre el mismo (ver cronGroupQueue.js).
-const FAILURES_FILE = path.join(TEMP_DIR, 'auto-restore-main.failures.json')
+// El cron se ejecuta desde src/utils. La revisión manual comparte su cola.
+const FAILURES_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'uploads', 'tmp', 'auto-restore-main.failures.json')
 // Si hay subidas activas, NO debemos tocar la sesión global de MEGAcmd.
 async function safeMegaLogout(ctx, why = ''){
   await megaLogoutSafe(`${ctx}${why ? ` why=${why}` : ''}`);
@@ -90,19 +92,17 @@ function truncateBody(s, max = 0) {
   return str.length > limit ? str.slice(0, Math.max(0, limit - 3)) + '...' : str;
 }
 
-async function notifyAutomationError({ title, body }) {
-  try {
-    await prisma.notification.create({
-      data: {
-        title,
-        body: truncateBody(body),
-        status: 'UNREAD',
-        type: 'STORAGE',
-        typeStatus: 'ERROR'
-      }
-    });
-  } catch (e) {
-    log.warn(`[NOTIF] No se pudo crear notificación: ${e.message}`);
+async function notifyAudit(promise) {
+  try { await promise; }
+  catch (err) { log.warn('[NOTIF][CRON] No se pudo actualizar la incidencia ' + (err.code || '')); }
+}
+
+async function checking(account, operation) {
+  try { return await operation(); }
+  catch (error) {
+    // Un fallo del respaldo no debe cambiar el estado de la principal.
+    error.auditAccount = { id: account.id, alias: account.alias };
+    throw error;
   }
 }
 
@@ -116,25 +116,21 @@ async function getAccountMetrics(account) {
 
 async function inventory(account, assets) {
   const base = (account.baseFolder || '/').replaceAll('\\', '/');
-  await assertMegaAccount(prisma, runCmd, account.id);
-  const folders = new Set((await listMegaFiles(runCmd, base)).map(n => n.replace(/\/$/, '')));
-  if (assets.length && !folders.size) throw new Error('MEGA_EMPTY_ROOT account=' + account.id);
-  const present = new Map();
-  for (const asset of assets) {
-    if (!folders.has(asset.slug)) continue;
-    const files = await listMegaFiles(runCmd, path.posix.join(base, asset.slug));
-    const file = selectArchive(files, getArchiveFileName(asset.archiveName));
-    if (file) present.set(asset.id, file);
-  }
-  await assertMegaAccount(prisma, runCmd, account.id);
-  return present;
+  let securityNotice = false;
+  const present = await readMegaInventory({
+    base, assets, archiveName: getArchiveFileName,
+    verify: () => assertMegaAccount(prisma, runCmd, account.id),
+    list: folder => listMegaFiles(runCmd, folder, { requireListing: true, onSecurityNotice: () => { securityNotice = true; } }),
+  });
+  return { present, securityNotice };
 }
 
-async function recordMetrics(account) {
+async function recordMetrics(account, securityNotice) {
   const metrics = await getAccountMetrics(account);
   await prisma.megaAccount.update({ where: { id: account.id }, data: {
-    ...metrics, status: 'CONNECTED', statusMessage: null, lastCheckAt: new Date(),
+    ...metrics, status: 'CONNECTED', statusMessage: securityNotice ? 'MEGA solicita actualizar la seguridad' : null, lastCheckAt: new Date(),
   } });
+  await notifyAudit(completeInventory(prisma, account, securityNotice));
   return metrics;
 }
 
@@ -144,10 +140,11 @@ async function inspectAccount(account, assets) {
   const c = account.credentials;
   try {
     await megaLogin(decryptToJson(c.encData, c.encIv, c.encTag), buildCtx(account));
-    const present = await inventory(account, assets);
-    const metrics = await recordMetrics(account);
+    const { present, securityNotice } = await inventory(account, assets);
+    if (!present.size && assets.length > 1) throw new Error('MEGA_EMPTY_SCAN');
+    const metrics = await recordMetrics(account, securityNotice);
     const missing = assets.filter(a => !present.has(a.id)).map(a => a.id);
-    return { accountId: account.id, ...metrics, matched: present.size, missing };
+    return { accountId: account.id, ...metrics, matched: present.size, missing, securityNotice };
   } finally {
     await safeMegaLogout(buildCtx(account), 'audit');
   }
@@ -167,7 +164,14 @@ export async function auditMegaGroup(id) {
     for (const account of accounts) {
       if (hasRecentUploads()) return { skipped: true, reason: 'UPLOADS_ACTIVE', results };
       if (!account.credentials || account.suspended) throw new Error('ACCOUNT_UNAVAILABLE ' + account.id);
-      results.push(await inspectAccount(account, main.assets));
+      const result = await checking(account, () => inspectAccount(account, main.assets));
+      results.push(result);
+      if (account.id !== id) await notifyAudit(reportBackup(prisma, id, account.id, result.missing));
+    }
+    if (!results[0].missing.length) {
+      await notifyAudit(reportRestore(prisma, id, []));
+      const failures = loadFailures(FAILURES_FILE);
+      if (failures[id]) saveFailures(FAILURES_FILE, clearFailure(failures, id));
     }
     return { id, total: main.assets.length, results };
   }, { wait: false });
@@ -226,14 +230,14 @@ async function restoreGroupFiles(main, backupAccounts, assetMap, candidateAssets
   let regeneratedLinks = 0, restored = 0;
 
   // FASE 1: MAIN (Scan)
-  await withMegaLock(async () => {
+  await checking(main, () => withMegaLock(async () => {
     const px = await setStickyProxyForAccount(main);
     if (!px?.ok) throw new Error(`NO_PROXY main phase1: ${px?.reason || 'unknown'}`);
     const payload = decryptToJson(main.credentials.encData, main.credentials.encIv, main.credentials.encTag);
     await safeMegaLogout(buildCtx(main), 'phase1-main-pre');
     await megaLogin(payload, buildCtx(main));
     const remoteBaseMain = (main.baseFolder || '/').replaceAll('\\', '/');
-    const present = await inventory(main, candidateAssets);
+    const { present, securityNotice } = await inventory(main, candidateAssets);
     if (!present.size && candidateAssets.length > 1) throw new Error('MEGA_EMPTY_SCAN: verificar manualmente antes de restaurar todo el grupo');
     for (const asset of candidateAssets) {
       const remoteFolder = path.posix.join(remoteBaseMain, asset.slug);
@@ -259,9 +263,9 @@ async function restoreGroupFiles(main, backupAccounts, assetMap, candidateAssets
         needDownload.set(asset.id, asset);
       }
     }
-    await recordMetrics(main);
+    await recordMetrics(main, securityNotice);
     await safeMegaLogout(buildCtx(main), 'phase1-main-post');
-  }, 'CRON-PHASE1');
+  }, 'CRON-PHASE1'));
   log.info(`[CRON][RESUMEN][FASE1] existentes=${existingSet.size} faltantes=${needDownload.size} linksRegenerados=${regeneratedLinks}`);
 
   // FASE 2: Descargar faltantes desde BACKUPs
@@ -270,7 +274,7 @@ async function restoreGroupFiles(main, backupAccounts, assetMap, candidateAssets
       if (needDownload.size === recovered.size) break;
       if (!b.credentials || b.suspended) continue;
       const payloadB = decryptToJson(b.credentials.encData, b.credentials.encIv, b.credentials.encTag);
-      await withMegaLock(async () => {
+      await checking(b, () => withMegaLock(async () => {
         const px = await setStickyProxyForAccount(b);
         if (!px?.ok) throw new Error(`NO_PROXY backup phase2: ${px?.reason || 'unknown'}`);
         await safeMegaLogout(buildCtx(b), 'phase2-backup-pre');
@@ -284,12 +288,12 @@ async function restoreGroupFiles(main, backupAccounts, assetMap, candidateAssets
           await megaLogin(payloadB, buildCtx(b));
         };
 
+        const { present } = await inventory(b, Array.from(needDownload.values()));
         for (const [assetId, asset] of Array.from(needDownload.entries())) {
           if (recovered.has(assetId)) continue;
           const remoteBaseB = (b.baseFolder || '/').replaceAll('\\', '/');
           const remoteFolderB = path.posix.join(remoteBaseB, asset.slug);
-          const names = await listMegaFiles(runCmd, remoteFolderB);
-          const fileName = selectArchive(names, getArchiveFileName(asset.archiveName));
+          const fileName = present.get(assetId);
           if (!fileName) continue;
           const remoteFile = path.posix.join(remoteFolderB, fileName);
           const localTemp = path.join(TEMP_DIR, `restore-${asset.id}-${Date.now()}-${fileName}`);
@@ -316,12 +320,12 @@ async function restoreGroupFiles(main, backupAccounts, assetMap, candidateAssets
           }
         }
         await safeMegaLogout(buildCtx(b), 'phase2-backup-post');
-      }, `CRON-DL-${b.id}`);
+      }, `CRON-DL-${b.id}`));
     }
   }
 
   // FASE 3: Subir a MAIN y exportar link
-  await withMegaLock(async () => {
+  await checking(main, () => withMegaLock(async () => {
     if (recovered.size) {
       const px = await setStickyProxyForAccount(main);
       if (!px?.ok) throw new Error(`NO_PROXY main phase3: ${px?.reason || 'unknown'}`);
@@ -336,7 +340,15 @@ async function restoreGroupFiles(main, backupAccounts, assetMap, candidateAssets
         await megaLogin(payload, buildCtx(main));
       };
 
+      // La sesión cambió al descargar. Comprobar de nuevo antes de restaurar.
+      const { present, securityNotice } = await inventory(main, candidateAssets);
+      if (!present.size && candidateAssets.length > 1) throw new Error('MEGA_EMPTY_SCAN');
       for (const [assetId, info] of recovered.entries()) {
+        if (present.has(assetId)) {
+          needDownload.delete(assetId);
+          existingSet.add(assetId);
+          continue;
+        }
         const asset = assetMap.get(assetId);
         const remoteBase = (main.baseFolder || '/').replaceAll('\\', '/');
         const remoteFolder = path.posix.join(remoteBase, asset.slug);
@@ -367,10 +379,10 @@ async function restoreGroupFiles(main, backupAccounts, assetMap, candidateAssets
           try { if (fs.existsSync(info.localTemp)) fs.unlinkSync(info.localTemp); } catch {}
         }
       }
-      await recordMetrics(main);
+      await recordMetrics(main, securityNotice);
       await safeMegaLogout(buildCtx(main), 'phase3-main-post');
     }
-  }, 'CRON-PHASE3');
+  }, 'CRON-PHASE3'));
 
   const skippedExisting = existingSet.size;
   const notRecovered = Array.from(needDownload.keys()).length;
@@ -384,31 +396,22 @@ async function restoreGroupFiles(main, backupAccounts, assetMap, candidateAssets
   // Auditoría progresiva: también se contrastan las copias cuando MAIN está completa.
   const backups = [];
   for (const b of backupAccounts) {
-    if (!b.credentials || b.suspended) throw new Error('BACKUP_UNAVAILABLE account=' + b.id);
-    const check = await inspectAccount(b, candidateAssets);
+    const check = await checking(b, async () => {
+      if (!b.credentials || b.suspended) throw new Error('BACKUP_UNAVAILABLE');
+      return inspectAccount(b, candidateAssets);
+    });
     backups.push(check);
     log.info('[CRON][AUDIT] ' + JSON.stringify({ mainId: main.id, ...check }));
-    if (check.missing.length) {
-      await notifyAutomationError({ title: 'Copias de MEGA pendientes de revisión',
-        body: 'MAIN ' + main.id + ', respaldo ' + b.id + ', modelos sin copia encontrada ' + check.missing.slice(0, 50).join(', ') });
-    }
+    if (!maxAssets) await notifyAudit(reportBackup(prisma, main.id, b.id, check.missing));
   }
 
+  if (!maxAssets) await notifyAudit(reportRestore(prisma, main.id, [...needDownload.keys()]));
   if (restored > 0 && !notRecovered) {
     try {
       const notifTitle = 'Restauración automática de assets desde backups completada';
       const notifBody = `Cuenta MAIN ${main.alias || '--'} (${main.email || '--'}). Total: ${candidateAssets.length}. Restaurados: ${restored}. Existentes: ${skippedExisting}. Links regenerados: ${regeneratedLinks}. No recuperados: ${notRecovered}. Duración: ${durMs} ms.`
       await prisma.notification.create({ data: { title: notifTitle, body: truncateBody(notifBody), status: 'UNREAD', type: 'STORAGE', typeStatus: 'SUCCESS' } });
     } catch (e) { log.warn('[NOTIF][CRON] No se pudo crear notificación (restored>0): ' + e.message); }
-  } else if (notRecovered > 0) {
-    try {
-      const pendingIds = Array.from(needDownload.keys());
-      const notifTitle = 'Fallo en restauración automática de assets';
-      const notifBody = `Cuenta MAIN ${main.alias || '--'} (${main.email || '--'}). Faltantes=${pendingIds.length}. Restaurados=${restored}. IDs pendientes: ${pendingIds.slice(0, 50).join(', ')}${pendingIds.length > 50 ? ' ...' : ''}. Links regenerados: ${regeneratedLinks}. Duración: ${durMs} ms.`;
-      await prisma.notification.create({ data: { title: notifTitle, body: truncateBody(notifBody), status: 'UNREAD', type: 'STORAGE', typeStatus: 'ERROR' } });
-    } catch (e) { log.warn('[NOTIF][CRON][FAIL] No se pudo crear notificación de fallo: ' + e.message); }
-  } else {
-    log.info('[CRON][NOTIF][SKIP] restored=0 pero noRecovered=0 (todos existen, sin restauraciones)');
   }
   return { ok: notRecovered === 0, backups, restored, existing: skippedExisting, regeneratedLinks, notRecovered, total: candidateAssets.length };
 }
@@ -433,6 +436,7 @@ async function runLockedRestore() {
   const forced = process.env.MAIN_ACCOUNT_ID ? Number(process.env.MAIN_ACCOUNT_ID) : null;
   const maxAssets = process.env.MAX_ASSETS !== undefined ? Number(process.env.MAX_ASSETS) : null;
   try {
+    await notifyAudit(escalateAuditFailures(prisma));
     if (forced){
       const main = await prisma.megaAccount.findUnique({ where:{ id:forced }, include:{ credentials:true, backups:{ include:{ backupAccount:{ include:{ credentials:true } } } } } })
       if (!main) throw new Error(`Main forzada inválida`)
@@ -507,27 +511,16 @@ async function runLockedRestore() {
         failures = res.ok ? clearFailure(failures, m.id) : recordFailure(failures, m.id, Date.now(), 'Recuperación incompleta');
         saveFailures(FAILURES_FILE, failures);
       } catch (e) {
-        log.error(`[CRON][ERROR] Fallo procesando grupo mainId=${m.id} (${m.alias || '--'}): ${e.message}`);
-        failures = recordFailure(failures, m.id, Date.now(), e.message);
+        const account = e.auditAccount || m;
+        const { code } = auditFailure(e);
+        log.error('[CRON][ERROR] grupo=' + m.id + ' cuenta=' + account.id + ' motivo=' + code);
+        const now = Date.now();
+        failures = recordFailure(failures, m.id, now, code);
         saveFailures(FAILURES_FILE, failures);
-        log.info(`[CRON][COLA] mainId=${m.id} en pausa ${cooldownHours(failures[m.id].count)} h (fallo #${failures[m.id].count} seguido)`);
-        try {
-          await prisma.megaAccount.update({
-            where: { id: m.id },
-            data: { status: 'ERROR', statusMessage: `Fallo cron: ${String(e.message).slice(0, 200)}` }
-          });
-          const errBody = `Ocurrió un error al procesar/restaurar grupo (MAIN id=${m.id} alias=${m.alias || '--'}): ${e.message}`;
-          await prisma.notification.create({
-            data: {
-              title: 'Error en revisión/restauración automática de backups',
-              body: truncateBody(errBody),
-              status: 'UNREAD',
-              type: 'STORAGE',
-              typeStatus: 'ERROR'
-            }
-          });
-        } catch {}
-        summaryResults.push({ mainId: m.id, ok: false, error: e.message });
+        const hours = cooldownHours(failures[m.id].count);
+        log.info('[CRON][COLA] mainId=' + m.id + ' en pausa ' + hours + ' h');
+        await notifyAudit(noteAuditFailure(prisma, account, e, new Date(now + hours * 3600000)));
+        summaryResults.push({ mainId: m.id, ok: false, error: code });
       }
     }
 
