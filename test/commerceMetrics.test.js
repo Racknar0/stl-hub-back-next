@@ -70,6 +70,18 @@ test('commerce: la prueba de registro exige invitado, variante conocida, ficha y
   assert.equal((await post(events)).inserted, 0)
 })
 
+test('commerce: el registro en la ficha conserva su motivo solo en vistas válidas', async () => {
+  const { rows, post } = setup()
+  const exposure = { ...view, eventName: 'guest_registration_view', surface: 'detail', reason: 'guest_inline_v2', journeyId: 'journey_01' }
+  const events = [
+    exposure, { ...exposure, journeyId: null }, { ...exposure, assetId: null }, { ...exposure, surface: 'register' },
+    { ...exposure, reason: 'guest_inline_v3' }, { ...view, reason: exposure.reason },
+  ].map((item, i) => ({ ...item, eventId: 'inline_event_' + i }))
+  assert.equal((await post(events)).inserted, 2)
+  assert.deepEqual([...rows.values()].map(row => row.reason), ['guest_inline_v2', null])
+  assert.equal((await post(events)).inserted, 0)
+})
+
 test('commerce: deduplica entre lotes, conserva contexto por evento y excluye datos arbitrarios', async () => {
   const { rows, post } = setup()
   const first = { ...view, intentAssetId: null, email: 'private', userId: 200, reason: 'private' }
@@ -119,6 +131,8 @@ test('commerce: solo usa la identidad del token firmado y descarta administrador
   assert.equal((await post([view], auth(1))).inserted, 1)
   assert.equal((await post([{ ...view, eventId: 'event_0002', eventName: 'guest_registration_view',
     journeyId: 'journey_01', surface: 'detail', reason: 'guest_b_v1' }], auth(1))).inserted, 0)
+  assert.equal((await post([{ ...view, eventId: 'event_0003', eventName: 'guest_registration_view',
+    journeyId: 'journey_01', surface: 'detail', reason: 'guest_inline_v2' }], auth(1))).inserted, 0)
   assert.equal(rows.get(view.eventId).userId, 11)
 })
 

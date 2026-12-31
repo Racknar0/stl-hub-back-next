@@ -4,11 +4,13 @@ const DAY = 86400000
 const WINDOW_DAYS = 7
 const QA_ASSET = 2147483647
 const VARIANTS = { guest_a_v1: 'A', guest_b_v1: 'B' }
+const INLINE = 'guest_inline_v2'
+const groupOf = reason => reason === INLINE ? 'inline' : 'experiment'
 const identity = { anonId: { not: null }, sessionId: { not: null }, journeyId: { not: null } }
 const realAsset = { gt: 0, lt: QA_ASSET }
 const viewFilter = {
   ...identity, eventName: 'guest_registration_view', surface: 'detail', userId: null,
-  reason: { in: Object.keys(VARIANTS) }, assetId: realAsset,
+  reason: { in: [...Object.keys(VARIANTS), INLINE] }, assetId: realAsset,
   AND: ['originAssetId', 'intentAssetId'].map(field => ({
     OR: [{ [field]: null }, { [field]: { not: QA_ASSET } }],
   })),
@@ -17,12 +19,13 @@ const contextFields = { anonId: true, sessionId: true, journeyId: true }
 const pathKey = (row, assetId) => JSON.stringify([row.sessionId, row.journeyId, assetId])
 
 function summarize(visitors) {
-  const variants = Object.values(VARIANTS).map(variant => ({
-    variant, visitors: 0, starts: 0, registrations: 0, buyers: 0,
+  const empty = () => ({
+    visitors: 0, starts: 0, registrations: 0, buyers: 0,
     matureVisitors: 0, matureStarts: 0, matureRegistrations: 0, matureBuyers: 0,
-  }))
-  for (const visitor of visitors.values()) {
-    const row = variants.find(v => v.variant === visitor.variant)
+  })
+  const variants = Object.values(VARIANTS).map(variant => ({ variant, ...empty() }))
+  const inline = empty()
+  function count(visitor, row) {
     row.visitors++
     if (visitor.mature) row.matureVisitors++
     for (const [field, mature] of [['starts', 'matureStarts'], ['registrations', 'matureRegistrations'], ['buyers', 'matureBuyers']]) {
@@ -32,7 +35,11 @@ function summarize(visitors) {
       }
     }
   }
-  return { windowDays: WINDOW_DAYS, variants }
+  for (const visitor of visitors.values()) {
+    if (visitor.experiment) count(visitor.experiment, variants.find(v => v.variant === VARIANTS[visitor.experiment.reason]))
+    if (visitor.inline) count(visitor.inline, inline)
+  }
+  return { windowDays: WINDOW_DAYS, variants, inline }
 }
 
 async function firstExposures(db, start, end, until, now) {
@@ -46,14 +53,22 @@ async function firstExposures(db, start, end, until, now) {
     let visitor = visitors.get(view.anonId)
     if (!visitor) {
       if (view.occurredAt >= end) continue
-      const expires = +view.occurredAt + WINDOW_DAYS * DAY
-      visitor = { variant: VARIANTS[view.reason], first: view.occurredAt, expires, mature: expires <= now, paths: new Map() }
+      visitor = { first: view.occurredAt, paths: new Map() }
       visitors.set(view.anonId, visitor)
     }
-    // Una reapertura en otro recorrido habilita ese modelo, sin reiniciar los siete días.
-    if (visitor.variant !== VARIANTS[view.reason] || view.occurredAt >= visitor.expires) continue
+    // El experimento y el formulario tienen primeras vistas y plazos independientes.
+    const group = groupOf(view.reason)
+    if (!visitor[group] && view.occurredAt < end) {
+      const expires = +view.occurredAt + WINDOW_DAYS * DAY
+      visitor[group] = { reason: view.reason, expires, mature: expires <= now }
+    }
+    if (visitor[group] && visitor[group].reason !== view.reason) continue
+    // Conservar los cambios de formato incluso tras el cierre para no atribuir
+    // al experimento un alta posterior en el formulario de la misma ficha.
     const key = pathKey(view, view.assetId)
-    if (!visitor.paths.has(key)) visitor.paths.set(key, view.occurredAt)
+    if (!visitor.paths.has(key)) visitor.paths.set(key, [])
+    const changes = visitor.paths.get(key)
+    if (changes.at(-1)?.group !== group) changes.push({ group, at: view.occurredAt })
   }
 
   // Solo consultamos si estos visitantes ya habían participado en el historial conservado.
@@ -61,18 +76,24 @@ async function firstExposures(db, start, end, until, now) {
   const ids = [...visitors.keys()]
   for (let i = 0; i < ids.length; i += 5000) {
     const previous = await db.commerceEvent.groupBy({
-      by: ['anonId'],
+      by: ['anonId', 'reason'],
       where: { ...viewFilter, anonId: { in: ids.slice(i, i + 5000) }, occurredAt: { lt: start } },
     })
-    for (const row of previous) visitors.delete(row.anonId)
+    for (const row of previous) {
+      const visitor = visitors.get(row.anonId)
+      if (!visitor) continue
+      delete visitor[groupOf(row.reason)]
+      if (!visitor.experiment && !visitor.inline) visitors.delete(row.anonId)
+    }
   }
   return visitors
 }
 
 function matchView(visitors, row, assetId, at) {
   const visitor = visitors.get(row.anonId)
-  const seen = visitor?.paths.get(pathKey(row, assetId))
-  return seen && seen <= at && at < visitor.expires ? visitor : null
+  const seen = visitor?.paths.get(pathKey(row, assetId))?.findLast(change => change.at <= at)
+  const exposure = seen && visitor[seen.group]
+  return exposure && at < exposure.expires ? exposure : null
 }
 
 function approvedAt(payment) {
@@ -96,12 +117,9 @@ export async function guestRegistrationExperiment(db, { start, end, now = new Da
       where: {
         ...identity, eventName: 'registration_started', occurredAt: interval,
         assetId: realAsset, AND: viewFilter.AND,
-        OR: [
-          { surface: 'register', reason: { in: ['email', 'google'] } },
-          { surface: 'detail', reason: 'google' },
-        ],
+        surface: { in: ['register', 'detail'] }, reason: { in: ['email', 'google'] },
       },
-      select: { ...contextFields, occurredAt: true, assetId: true },
+      select: { ...contextFields, occurredAt: true, assetId: true, surface: true, reason: true },
     }),
     db.user.findMany({
       where: { ...identity, roleId: { not: 2 }, createdAt: interval, intentAssetId: realAsset },
@@ -110,7 +128,11 @@ export async function guestRegistrationExperiment(db, { start, end, now = new Da
   ])
   for (const event of starts) {
     const visitor = matchView(visitors, event, event.assetId, event.occurredAt)
-    if (visitor) visitor.starts = true
+    if (!visitor) continue
+    const validStart = visitor.reason === INLINE
+      ? event.surface === 'detail'
+      : event.surface === 'register' || event.reason === 'google'
+    if (validStart) visitor.starts = true
   }
   // Un alta real sigue siendo válida si se perdió la señal del navegador.
   const signups = new Map()

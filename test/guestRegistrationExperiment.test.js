@@ -11,6 +11,7 @@ const view = (hour, extra = {}) => ({
   ...context, occurredAt: at(hour), eventName: 'guest_registration_view', surface: 'detail',
   reason: 'guest_a_v1', userId: null, assetId: 33, ...extra,
 })
+const inline = (hour, extra = {}) => view(hour, { reason: 'guest_inline_v2', ...extra })
 const start = (hour, extra = {}) => view(hour, { eventName: 'registration_started', reason: 'google', ...extra })
 const signup = (hour, extra = {}) => ({
   ...context, id: 1, createdAt: at(hour), roleId: 1, intentAssetId: 33, ...extra,
@@ -20,7 +21,7 @@ const payment = (hour, extra = {}) => ({
   status: 'COMPLETED', amount: 18, ...extra,
 })
 const empty = variant => ({
-  variant, visitors: 0, starts: 0, registrations: 0, buyers: 0,
+  ...(variant ? { variant } : {}), visitors: 0, starts: 0, registrations: 0, buyers: 0,
   matureVisitors: 0, matureStarts: 0, matureRegistrations: 0, matureBuyers: 0,
 })
 
@@ -73,7 +74,7 @@ test('el informe administrativo conecta las señales aceptadas con altas y pagos
     json: body => body,
   })
   assert.equal(response.tab, query.tab)
-  assert.deepEqual(response.data, { windowDays: 7, variants: [
+  assert.deepEqual(response.data, { windowDays: 7, inline: empty(), variants: [
     { variant: 'A', visitors: 1, starts: 1, registrations: 1, buyers: 1,
       matureVisitors: 1, matureStarts: 1, matureRegistrations: 1, matureBuyers: 1 }, empty('B'),
   ] })
@@ -91,11 +92,54 @@ test('el rango selecciona primeras vistas, conserva la variante y admite otra fi
   ]
   const users = [signup(28, { ...other, intentAssetId: 75 }), signup(25, { anonId: b.anonId, id: 2 })]
   const result = await report(events, users, [payment(35), payment(40, { id: 7 }), payment(55, { id: 8, userId: 2, externalOrderId: 'new' })])
-  assert.deepEqual(result, { windowDays: 7, variants: [
+  assert.deepEqual(result, { windowDays: 7, inline: empty(), variants: [
     { variant: 'A', visitors: 1, starts: 1, registrations: 1, buyers: 1,
       matureVisitors: 1, matureStarts: 1, matureRegistrations: 1, matureBuyers: 1 },
     { ...empty('B'), visitors: 1, starts: 1, registrations: 1, buyers: 1 },
   ] })
+})
+
+test('el formulario en ficha atribuye correo, alta y compra sin duplicarlos en el experimento anterior', async () => {
+  const result = await report([
+    view(0), inline(20), inline(21), start(22, { reason: 'email' }),
+  ], [signup(23)], [payment(30)])
+  assert.deepEqual(result, {
+    windowDays: 7,
+    variants: [{ ...empty('A'), visitors: 1, matureVisitors: 1 }, empty('B')],
+    inline: { ...empty(), visitors: 1, starts: 1, registrations: 1, buyers: 1 },
+  })
+})
+
+test('la primera exposición de cada formato se filtra independientemente del historial del otro', async () => {
+  const result = await report([
+    view(-2), view(0), inline(1), start(2),
+    inline(-1, { anonId: 'other' }), inline(1, { anonId: 'other' }),
+    view(2, { anonId: 'other', reason: 'guest_b_v1' }), start(3, { anonId: 'other', surface: 'register', reason: 'email' }),
+  ], [signup(3)], [payment(4)])
+  assert.deepEqual(result.variants, [empty('A'), { ...empty('B'), visitors: 1, starts: 1, matureVisitors: 1, matureStarts: 1 }])
+  assert.deepEqual(result.inline, {
+    visitors: 1, starts: 1, registrations: 1, buyers: 1,
+    matureVisitors: 1, matureStarts: 1, matureRegistrations: 1, matureBuyers: 1,
+  })
+})
+
+test('un cambio posterior al cierre no traslada el alta al formato anterior', async () => {
+  const events = [view(0), start(2), inline(25), start(26, { reason: 'email' })]
+  const result = await report(events, [signup(27)], [payment(28)])
+  assert.deepEqual(result.variants[0], { ...empty('A'), visitors: 1, starts: 1, matureVisitors: 1, matureStarts: 1 })
+  assert.deepEqual(result.inline, empty())
+  const next = await report(events, [signup(27)], [payment(28)], { ...period, start: at(24), end: at(48) })
+  assert.deepEqual(next.variants, [empty('A'), empty('B')])
+  assert.deepEqual(next.inline, { ...empty(), visitors: 1, starts: 1, registrations: 1, buyers: 1 })
+})
+
+test('la ficha conserva el plazo de siete días y solo atribuye inicios en el mismo modelo y recorrido', async () => {
+  const result = await report([
+    inline(1), start(2, { surface: 'register' }), start(3, { assetId: 34 }),
+    start(4, { reason: 'email', journeyId: 'other' }), inline(168), start(169, { reason: 'email' }),
+  ], [signup(169)], [payment(170)])
+  assert.deepEqual(result.inline, { ...empty(), visitors: 1, matureVisitors: 1 })
+  assert.deepEqual(result.variants, [empty('A'), empty('B')])
 })
 
 test('ignora vistas incompletas, cuentas ya identificadas, modelos de QA y versiones ajenas', async () => {
@@ -104,8 +148,9 @@ test('ignora vistas incompletas, cuentas ya identificadas, modelos de QA y versi
     { reason: 'guest_b_v2' }, { surface: 'register' }, { assetId: null },
     { assetId: 2147483647 }, { intentAssetId: 2147483647 }, { originAssetId: 2147483647 },
   ]
-  const result = await report(invalid.map(fields => view(1, fields)))
+  const result = await report(invalid.flatMap(fields => [view(1, fields), inline(1, fields)]))
   assert.deepEqual(result.variants, [empty('A'), empty('B')])
+  assert.deepEqual(result.inline, empty())
 })
 
 test('solo atribuye inicios y altas reales tras ver el modelo en esa sesión y recorrido', async () => {

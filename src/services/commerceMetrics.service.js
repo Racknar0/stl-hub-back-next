@@ -19,7 +19,8 @@ const REASONS = new Set([
   'suggestion', 'prev', 'next', 'category', 'tag', 'email', 'google', 'paypal', 'mercadopago',
 ])
 const PLANS = new Set(['1m', '3m', '6m', '12m'])
-const GUEST_VARIANTS = new Set(['guest_a_v1', 'guest_b_v1'])
+// El formulario universal tiene su propio motivo, fuera de los grupos A/B históricos.
+const GUEST_VIEW_REASONS = new Set(['guest_a_v1', 'guest_b_v1', 'guest_inline_v2'])
 const opaqueId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(value) ? value : null
 const positiveInt = (value, max = 2147483647) => Number.isInteger(value) && value > 0 && value <= max ? value : null
 
@@ -48,7 +49,7 @@ export function buildCommerceRows(events, context, { domain, userId, now }) {
     if (!anonId || !sessionId) continue
     const journeyId = opaqueId(eventContext(item, context, 'journeyId'))
     const guestView = eventName === 'guest_registration_view'
-    if (guestView && (userId || !journeyId || item.surface !== 'detail' || !GUEST_VARIANTS.has(item.reason))) continue
+    if (guestView && (userId || !journeyId || item.surface !== 'detail' || !GUEST_VIEW_REASONS.has(item.reason))) continue
     const durationMs = eventName === 'model_active_time' ? positiveInt(item.durationMs, 86400000) : null
     if (eventName === 'model_active_time' && !durationMs) continue
     const planId = PLANS.has(item.planId) ? item.planId : null
