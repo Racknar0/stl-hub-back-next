@@ -44,6 +44,7 @@ El escaneo prepara la entrega antes de repartir cuentas. El worker vuelve a comp
 - Si un ZIP, RAR o 7z único está limpio se puede entregar tal cual. Cuando sea posible se quitan entradas de una copia del ZIP sin recomprimir las mallas. En los otros casos se prepara un 7z con compresión rápida para piezas sueltas y sin recomprimir archivos ya empaquetados. Pueden quedar comprimidos limpios dentro de la descarga.
 - El escáner omite entregas ilegibles, incompletas, cifradas, sin modelo reconocido o sin foto válida. Puede terminar de inspeccionar las demás en segundo plano. Consulta `skippedPackages` en la respuesta del escaneo y en `scan-status`. Conserva los originales y corrige lo verificable. Registra las omisiones y continúa con las demás. No purgues ni fuerces la inclusión del paquete.
 - El peso de cada ficha escaneada corresponde al archivo preparado. Las fotos internas pueden figurar bajo `batch_previews/`. El paquete temporal está en `tmp/batch-packages/`, fuera de las descargas públicas. No edites esos temporales. Tras una subida correcta se limpia el origen solo si sigue coincidiendo con lo inspeccionado.
+- En Linux, al instalar o recrear `uploads/batch_previews`, asigna esa carpeta al usuario del backend y al grupo del servidor web (`www-data` en producción), con modo `2710`. El extractor conserva ese grupo y aplica `0640` a las fotos nuevas o reutilizadas. Si una vista previa falla, comprueba la URL de la web y los permisos de recorrido de las carpetas. Mantén privados los comprimidos y temporales.
 
 ### Revisión del lote
 

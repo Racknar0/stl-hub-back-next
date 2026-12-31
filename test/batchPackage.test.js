@@ -86,6 +86,29 @@ check('quita ejecutables, accesos, anuncios y previews sin modificar el ZIP ni l
   assert.ok(out.images.every(n => fs.existsSync(path.join(root, 'uploads', n))))
 })
 
+check('repara las fotos internas al reutilizar la caché sin modificar la entrega ni las externas', async t => {
+  const { root, archive, write, prep, source } = fixture(t)
+  const internal = await sharp(pic).resize(15).png().toBuffer()
+  write('modelo.zip', fs.readFileSync(archive('modelo.zip', { 'modelo.stl': stl, 'foto.png': internal })))
+  const external = path.join(source, picture)
+  const before = fs.statSync(external)
+  const first = await prep()
+  const preview = path.join(root, 'uploads', first.images.find(n => n.startsWith('batch_previews/')))
+  if (process.platform !== 'win32') {
+    fs.chmodSync(path.dirname(preview), 0o700)
+    fs.chmodSync(preview, 0o600)
+  }
+  const next = await prep()
+  assert.deepEqual(next.images, first.images)
+  assert.equal(next.mtime, first.mtime)
+  assert.deepEqual(fs.readFileSync(preview), internal)
+  assert.equal(fs.statSync(external).mode, before.mode)
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(path.dirname(preview)).mode & 0o7777, 0o2710)
+    assert.equal(fs.statSync(preview).mode & 0o7777, 0o640)
+  }
+})
+
 check('ZIP disfrazado de ejecutable se recupera. Doble extensión ejecutable se omite', async t => {
   const { archive, write, unpack, prep } = fixture(t)
   write('modelo.EXE', fs.readFileSync(archive('fake.zip', { 'figura.STL': stl, 'photo.js': 'mock' })))

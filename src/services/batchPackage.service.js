@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import sharp from 'sharp'
 import { classifyImages, groupVolumes, identifyFile } from './batchPackagePolicy.js'
 import { batchPreviewKey, isAppleDouble } from './batchSourceFolder.js'
+import { preparePreviewDirectory } from './batchPreviewAccess.js'
 import { listBatchArchive, unpackBatchArchive, readPackageFiles, packBatchFiles, pruneZip } from '../utils/batchArchive.js'
 
 const GiB = 1024 ** 3
@@ -143,6 +144,7 @@ async function inspectTree(files, ctx, depth) {
 async function collectGallery(pictures, loc) {
   const seen = new Set()
   const gallery = []
+  let sharePreview
   for (const pic of pictures.sort((a, b) => Number(a.internal) - Number(b.internal))) {
     if (pic.size > 64 * 1024 ** 2 || !pic.size) continue
     const data = await fs.readFile(pic.file)
@@ -154,11 +156,13 @@ async function collectGallery(pictures, loc) {
       // la carpeta de origen para que un reescaneo no las convierta en modelos.
       const format = (await sharp(data, { limitInputPixels: 70_000_000 }).metadata().catch(() => null))?.format
       if (!['jpeg', 'png', 'webp', 'gif', 'tiff'].includes(format)) continue
-      await fs.mkdir(loc.previews, { recursive: true })
-      file = path.join(loc.previews, hash + '.' + (format === 'jpeg' ? 'jpg' : format))
-      await fs.writeFile(file, data, { flag: 'wx' }).catch(async err => {
+      sharePreview ??= await preparePreviewDirectory(loc.previews)
+      const name = hash + '.' + (format === 'jpeg' ? 'jpg' : format)
+      file = path.join(loc.previews, name)
+      await fs.writeFile(file, data, { flag: 'wx', mode: 0o600 }).catch(async err => {
         if (err.code !== 'EEXIST' || sha(await fs.readFile(file)) !== hash) throw err
       })
+      await sharePreview(name)
     }
     seen.add(hash)
     gallery.push(path.relative(loc.uploads, file).split(path.sep).join('/'))
@@ -174,7 +178,17 @@ async function cached(loc, version, files) {
       path.join(loc.cache, 'download.' + record.ext)
     const stat = await fs.lstat(archive)
     if (!stat.isFile() || stat.size !== record.bytes || stat.mtimeMs !== record.mtime) return null
-    for (const photo of record.images) await fs.access(path.join(loc.uploads, photo))
+    let sharePreview
+    const prefix = 'batch_previews/' + loc.key + '/'
+    for (const photo of record.images) {
+      if (photo.startsWith('batch_previews/')) {
+        if (!photo.startsWith(prefix)) return null
+        sharePreview ??= await preparePreviewDirectory(loc.previews)
+        await sharePreview(photo.slice(prefix.length))
+      } else {
+        await fs.access(path.join(loc.uploads, photo))
+      }
+    }
     return { ...record, archive }
   } catch { return null }
 }
