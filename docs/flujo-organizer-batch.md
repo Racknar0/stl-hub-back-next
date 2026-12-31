@@ -5,7 +5,7 @@
 1. **Organizer.** Clasifica en orden de llegada. Agrupa cada modelo con sus partes y fotos. Lleva a la papelera recuperable la publicidad y las copias confirmadas, dejando una entrega completa.
 2. **Upload Batch.** Escanea las carpetas clasificadas. Genera los metadatos que falten, revisa el resultado y corrige los errores evidentes. Compara con Similares antes de seleccionar las fichas.
 3. **Revisión previa a la subida.** Selecciona solo el lote revisado. Comprueba portadas, galería, QR y publicidad de canales de Telegram, incluidas las imágenes extraídas. Revisa también las omisiones de la inspección automática del paquete.
-4. **Subida.** Si la orden incluye subir, usa Auto distribuir con el peso final de cada paquete aprobado, verifica principal y respaldos y confirma solo esos ID en la cola habitual. Informa al arrancar y comprueba el resultado.
+4. **Subida.** Si la orden incluye subir, usa Auto distribuir con el peso final de cada paquete aprobado, verifica la capacidad de principal y respaldos y confirma solo esos ID en la cola habitual. En todas las rondas, cierra con el informe de pendientes en cuanto compruebes la puesta en cola.
 
 **Aparta solo la entrega afectada y continúa con las demás sin esperar respuesta.** Resuelve automáticamente lo evidente. Esta regla se aplica en cada ronda, incluso si quedaron excepciones de una ronda anterior.
 
@@ -65,9 +65,10 @@ El escaneo prepara la entrega antes de repartir cuentas. El worker vuelve a comp
 - Para ajustar una zona usa la operación QR existente con path, findingId, decision blur y box en píxeles del original orientado. Para portada usa la misma ruta POST con {"action":"cover","path":"ruta exacta de la galería"}. Respeta la elegida por el usuario. Excluye una imagen inutilizable solo si hay otra adecuada. Nunca dejes una galería vacía. Los casos pendientes de Codex se revisan en Fotos. Dudosos y Fotos son filtros independientes.
 - Consulta de nuevo la cola. Guarda en el manifiesto los motivos y excepciones. Si queda algo sospechoso, avisa y excluye esa ficha del reparto. Si solo se pidió revisar, termina aquí.
 
-## 5. Subida autorizada y verificación
+## 5. Subida autorizada y cierre al arrancar la cola
 
 - Selecciona únicamente ID del manifiesto con estado editable, fotos verificadas y presentables, metadatos completos y sin decisiones pendientes. Excluye review y discard, errores, galerías vacías y otros lotes. No pulses aprobar todos para desbloquearlos.
 - Usa la distribución habitual entre cuentas elegibles. Comprueba capacidad libre de principal y respaldos, límites vigentes de la aplicación y espacio reservado en cola. No asignes por encima del límite. Guarda la asignación solo para los ID elegibles.
-- Confirma solo esos ID en POST /api/batch-imports/confirm. Registra confirmedIds y rechazos por QR o capacidad. Comprueba el estado real antes de reintentar para no duplicar. Supervisa principal, respaldo, errores, createdAssetId y publicación. Verifica que portada y galería final se vean bien. Una fila en cola aún no acredita una subida.
-- Entrega totales conciliados, enlace al manifiesto, incidencias y casos que requieren intervención. Conserva el historial recuperable y no purgues los originales como parte de una subida ordinaria.
+- Confirma solo esos ID en POST /api/batch-imports/confirm. Registra confirmedIds y rechazos. Vuelve a consultar la cola para comprobar los ID aceptados y si el worker empezó a procesarlos. Distingue en espera, en curso, completados y errores. Comprueba el estado real antes de reintentar para no duplicar. Si no arranca, investiga el bloqueo e informa del resultado.
+- **Cierra la ronda al poner los aprobados a subir.** No esperes las transferencias, los respaldos ni la publicación. Deja trabajar al servidor. Informa de inmediato del total enviado y de lo pendiente en Organizer, el escáner y Upload Batch, con ID, motivos, filtros o enlace al manifiesto. Si no quedó nada o no hubo aprobados, dilo. No cuentes un encolado como publicado.
+- Solo si el usuario pide seguimiento hasta el final, supervisa principal, respaldo, errores, createdAssetId, publicación, portada y galería final. Conserva el historial recuperable y no purgues los originales como parte de una subida ordinaria.
