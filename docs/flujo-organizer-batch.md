@@ -1,18 +1,18 @@
 # De Telegram Organizer a Upload Batch
 
-## Orden de trabajo y pausas
+## Orden de trabajo y excepciones
 
 1. **Organizer.** Clasifica en orden de llegada. Agrupa cada modelo con sus partes y fotos. Lleva a la papelera recuperable la publicidad y las copias confirmadas, dejando una entrega completa.
 2. **Upload Batch.** Escanea las carpetas clasificadas. Genera los metadatos que falten, revisa el resultado y corrige los errores evidentes. Compara con Similares antes de seleccionar las fichas.
 3. **Revisión previa a la subida.** Selecciona solo el lote revisado. Comprueba portadas, galería, QR y publicidad de canales de Telegram, incluidas las imágenes extraídas. Revisa también las omisiones de la inspección automática del paquete.
-4. **Subida.** Si la orden incluye subir y no quedan dudas, usa Auto distribuir con el peso final de cada paquete, verifica principal y respaldos y confirma el lote en la cola habitual. Informa al arrancar y comprueba el resultado.
+4. **Subida.** Si la orden incluye subir, usa Auto distribuir con el peso final de cada paquete aprobado, verifica principal y respaldos y confirma solo esos ID en la cola habitual. Informa al arrancar y comprueba el resultado.
 
-**Una duda que necesite al usuario pausa el lote completo en la etapa actual.** Resuelve automáticamente lo evidente. Ante una asociación incierta, posible duplicado, foto incorrecta, QR o enlace que no se pueda ocultar sin estropear la imagen, o una duda de contenido o permisos, aplica estas reglas.
+**Aparta solo la entrega afectada y continúa con las demás sin esperar respuesta.** Resuelve automáticamente lo evidente. Esta regla se aplica en cada ronda, incluso si quedaron excepciones de una ronda anterior.
 
-- Avisa en el chat en cuanto lo detectes. Indica la etapa, cuántos casos hay, sus ID o nombres, el motivo, dónde verlos y qué decisión falta. Si hay varios ya identificados, envía una sola lista. Si los filtros no muestran todos los casos, enlaza el informe con las excepciones.
-- Guarda el punto de pausa y los ID afectados en el manifiesto. En Organizer, no inicies el escaneo de Upload Batch. En Upload Batch, no avances otras fichas, no repartas cuentas y no envíes una parte del lote mientras esperas. Si hay trabajos ya enviados, informa de su estado y deja que terminen sin reiniciar servicios ni repetir envíos.
-- Espera a que el usuario comunique que lo resolvió o indique qué hacer con los casos señalados. El paso del tiempo o un cambio de contador no sustituyen su aviso. Vuelve a leer la cola y los archivos afectados, respeta las decisiones manuales y retoma en el punto guardado. Evita repetir comprobaciones ya válidas sobre archivos sin cambios.
-- Si todo está claro y la orden ya autoriza la subida, continúa sin pedir otro visto bueno. No esperes una respuesta por cada modelo ni publiques por tandas mientras revisas los demás, salvo instrucción expresa.
+- En Organizer, deja en origen los archivos sin identificar, sus partes y fotos de asociación incierta. Conserva sus alertas y registra los casos en el informe. No los empaquetes, descartes ni envíes al escáner. Termina de clasificar el resto.
+- En Upload Batch, deja en borrador cualquier posible duplicado o duda de fotos, QR, enlaces, contenido o permisos. Señala cada caso en Dudosos o Fotos según proceda. Exclúyelos de la distribución, confirmación y publicación. No apruebes en bloque para despejar avisos.
+- Avisa en el chat y enlaza el informe cuando los filtros no cubran todas las excepciones. Agrupa por etapa, ID o nombre, motivo y dónde revisarlo. Registra los casos en el manifiesto. Continúa con los demás hasta el alcance autorizado sin pedir otro visto bueno.
+- Para retomar las excepciones, vuelve a leer los archivos y la cola. Respeta las decisiones manuales. Solo reincorpora los casos resueltos y autorizados tras verificar los demás controles. Evita repetir envíos o revisiones válidas de archivos sin cambios.
 
 ## Alcance de la orden
 
@@ -42,7 +42,7 @@ El escaneo prepara la entrega antes de repartir cuentas. El worker vuelve a comp
 
 - Dentro de cada carpeta se comprueban los volúmenes, las firmas y los comprimidos anidados. Nunca ejecutes lo que contienen. Se separan los renders para la galería y se excluyen de la descarga los ejecutables, scripts, accesos directos y anuncios detectados. Se conservan las texturas identificadas, proyectos 3D, instrucciones, créditos y licencias. La clasificación es preventiva y no equivale a un antivirus.
 - Si un ZIP, RAR o 7z único está limpio se puede entregar tal cual. Cuando sea posible se quitan entradas de una copia del ZIP sin recomprimir las mallas. En los otros casos se prepara un 7z con compresión rápida para piezas sueltas y sin recomprimir archivos ya empaquetados. Pueden quedar comprimidos limpios dentro de la descarga.
-- El escáner omite entregas ilegibles, incompletas, cifradas, sin modelo reconocido o sin foto válida. Puede terminar de inspeccionar las demás en segundo plano. Consulta `skippedPackages` en la respuesta del escaneo y en `scan-status`. Conserva los originales y corrige lo verificable. Si hace falta una decisión, avisa y pausa el lote antes de avanzar. No purgues ni fuerces la inclusión del paquete.
+- El escáner omite entregas ilegibles, incompletas, cifradas, sin modelo reconocido o sin foto válida. Puede terminar de inspeccionar las demás en segundo plano. Consulta `skippedPackages` en la respuesta del escaneo y en `scan-status`. Conserva los originales y corrige lo verificable. Registra las omisiones y continúa con las demás. No purgues ni fuerces la inclusión del paquete.
 - El peso de cada ficha escaneada corresponde al archivo preparado. Las fotos internas pueden figurar bajo `batch_previews/`. El paquete temporal está en `tmp/batch-packages/`, fuera de las descargas públicas. No edites esos temporales. Tras una subida correcta se limpia el origen solo si sigue coincidiendo con lo inspeccionado.
 
 ### Revisión del lote
@@ -52,7 +52,7 @@ El escaneo prepara la entrega antes de repartir cuentas. El worker vuelve a comp
 3. Compara la galería con los candidatos de Similares publicados. Prioriza pose, base, escultura y contenido del paquete. El porcentaje por sí solo no basta. Conserva distintas versiones o escalas y señala las dudas. No borres el modelo del catálogo.
 4. Desde /var/www/backend importa el informe privado por stdin con node scripts/import-batch-codex.js. Formato JSON {"report":"lote-AAAAMMDD-inicio-fin","rows":[{"id":123,"state":"review","reason":"Escala distinta","candidateId":456,"folder":"Carpeta exacta","title":"Título"}]}. Usa clear si no hay duplicado y review para dudosos y copias confirmadas. archive solo documenta descartes históricos ya retirados. La importación preserva decisiones previas.
 5. Para duplicados nuevos confirmados usa la decisión discard en POST /api/batch-imports/items/:id/codex con la versión de la cola. Es reversible. Omite el descartado en todas las etapas siguientes. No reemplaces decisiones humanas. Verifica los contadores y las carpetas.
-6. Si quedan dudosos, avisa y pausa todo el lote. Indica el total real del filtro de Upload Batch, cuántos son nuevos y cuántos venían de antes. Facilita una lista por lote con motivos y fichas para comparar. Distingue posibles duplicados de bloqueos de foto, contenido y permisos.
+6. Si quedan dudosos, avisa y continúa con las fichas sin dudas. Indica el total real del filtro de Upload Batch, cuántos son nuevos y cuántos venían de antes. Facilita una lista por lote con motivos y fichas para comparar. Distingue posibles duplicados de bloqueos de foto, contenido y permisos.
 7. En Dudosos, «Conservar todos» afecta a los borradores del filtro y se puede deshacer en grupo. Conserva la ficha como borrador sin aprobar QR ni iniciar la subida. Cuando el usuario avise que terminó, comprueba estados y versiones. Respeta los descartes, selecciona los ID resueltos del lote y continúa con la revisión de fotos.
 
 ## 4. Fotos, QR y enlaces de canales
@@ -63,7 +63,7 @@ El escaneo prepara la entrega antes de repartir cuentas. El worker vuelve a comp
 - La política propone conservar marcas y difuminar enlaces periféricos o QR confirmados. Zonas centrales o de más del 5 % en fotos únicas o 10 % en galerías, QR inciertos y enlaces incompletos quedan pendientes. Para señalar otra duda usa overrides con el ID del hallazgo y el valor review. Para un falso positivo inequívoco usa discard. Repite la simulación si cambias algo.
 - Aplica solo tras comprobar el resultado. Envía la misma lista con el token de cada vista previa y los mismos overrides a node scripts/review-batch-photos.js --apply. Ante cambios de huella, error, falta de fotos o vista fallida, reevalúa el caso. No fuerces una aprobación.
 - Para ajustar una zona usa la operación QR existente con path, findingId, decision blur y box en píxeles del original orientado. Para portada usa la misma ruta POST con {"action":"cover","path":"ruta exacta de la galería"}. Respeta la elegida por el usuario. Excluye una imagen inutilizable solo si hay otra adecuada. Nunca dejes una galería vacía. Los casos pendientes de Codex se revisan en Fotos. Dudosos y Fotos son filtros independientes.
-- Consulta de nuevo la cola. Guarda en el manifiesto los motivos y excepciones. Si queda algo sospechoso, avisa y pausa antes de distribuir cuentas. Si solo se pidió revisar, termina aquí.
+- Consulta de nuevo la cola. Guarda en el manifiesto los motivos y excepciones. Si queda algo sospechoso, avisa y excluye esa ficha del reparto. Si solo se pidió revisar, termina aquí.
 
 ## 5. Subida autorizada y verificación
 
