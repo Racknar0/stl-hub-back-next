@@ -5,6 +5,7 @@ import { spawn } from 'child_process';
 import { SEVEN_ZIP } from '../../utils/archiveExtractor.js';
 import { PrismaClient } from '@prisma/client';
 import { afterMove, trackFiles } from '../../services/telegramFileHistory.service.js';
+import { getTrash, purgeTrash } from '../../controllers/organizerTrash.controller.js';
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -497,6 +498,9 @@ router.get('/archive/entry', async (req, res) => {
         if (!res.headersSent) res.status(422).json({ error: `No se pudo extraer: ${String(err.message || err).slice(0, 300)}` });
     }
 });
+
+router.get('/trash', getTrash);
+router.delete('/trash', purgeTrash);
 
 // Purge SOURCE_DIR (remove all orphan files)
 router.delete('/purge', async (req, res) => {
