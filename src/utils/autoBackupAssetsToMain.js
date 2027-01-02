@@ -217,7 +217,7 @@ async function processSingleMainGroup(main, maxAssets) {
   const assetMap = new Map(candidateAssets.map(a => [a.id, a]));
   const recovered = new Map();
   try {
-    return await restoreGroupFiles(main, backupAccounts, assetMap, candidateAssets, tStart, recovered);
+    return await restoreGroupFiles(main, backupAccounts, assetMap, candidateAssets, tStart, recovered, maxAssets);
   } finally {
     for (const { localTemp } of recovered.values()) {
       try { fs.unlinkSync(localTemp); } catch {}
@@ -225,7 +225,7 @@ async function processSingleMainGroup(main, maxAssets) {
   }
 }
 
-async function restoreGroupFiles(main, backupAccounts, assetMap, candidateAssets, tStart, recovered) {
+async function restoreGroupFiles(main, backupAccounts, assetMap, candidateAssets, tStart, recovered, maxAssets) {
   const existingSet = new Set(), needDownload = new Map();
   let regeneratedLinks = 0, restored = 0;
 
